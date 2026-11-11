@@ -1775,8 +1775,14 @@ async def get_data_for_delivery(
             }
 
         grouped_items[delivery_id][grouping_key]["parties"].append(
-            {"party": item["party"], "party_quantity": item["party_quantity"]}
+            {
+                "party": item["party"],
+                "party_quantity": item["party_quantity"],
+                "warehouse": item.get("warehouse"),
+            }
         )
+        if item.get("warehouse") and not grouped_items[delivery_id][grouping_key].get("warehouse"):
+            grouped_items[delivery_id][grouping_key]["warehouse"] = item.get("warehouse")
 
     # 5. Собираем финальный результат
     for delivery_id, delivery_data in deliveries_map.items():
@@ -1818,8 +1824,14 @@ async def get_delivery_items(delivery_id: int, user=Depends(get_current_telegram
                 "parties": [],
             }
         grouped_items[grouping_key]["parties"].append(
-            {"party": item["party"], "party_quantity": item["party_quantity"]}
+            {
+                "party": item["party"],
+                "party_quantity": item["party_quantity"],
+                "warehouse": item.get("warehouse"),
+            }
         )
+        if item.get("warehouse") and not grouped_items[grouping_key].get("warehouse"):
+            grouped_items[grouping_key]["warehouse"] = item.get("warehouse")
     return list(grouped_items.values())
 
 @app.get(
@@ -2171,6 +2183,7 @@ async def send_delivery(
                 active_parties = [p for p in item.parties if p.moved_q > 0] if item.parties else []
                 if active_parties:
                     for party in active_parties:
+                        party_wh = getattr(party, "warehouse", None) or getattr(item, "warehouse", None)
                         items_to_insert.append(
                             DeliveryItems(
                                 delivery=new_delivery.id,
@@ -2179,6 +2192,7 @@ async def send_delivery(
                                 quantity=item.quantity,
                                 party=party.party,
                                 party_quantity=party.moved_q,
+                                warehouse=party_wh,
                                 line_of_business=item.line_of_business,
                             )
                         )
@@ -2189,6 +2203,7 @@ async def send_delivery(
                             order_ref=order.order,
                             product=item.product,
                             quantity=item.quantity,
+                            warehouse=getattr(item, "warehouse", None),
                             line_of_business=item.line_of_business,
                         )
                     )
@@ -2796,6 +2811,7 @@ async def update_delivery(
                 active_parties = [p for p in item.parties if p.moved_q > 0] if item.parties else []
                 if active_parties:
                     for party in active_parties:
+                        party_wh = party.warehouse or getattr(item, "warehouse", None)
                         items_to_insert.append(
                             DeliveryItems(
                                 delivery=data.delivery_id,
@@ -2804,7 +2820,7 @@ async def update_delivery(
                                 quantity=item.quantity,
                                 party=party.party,
                                 party_quantity=party.moved_q,
-                                warehouse=party.warehouse,
+                                warehouse=party_wh,
                                 line_of_business=item.line_of_business,
                             )
                         )
@@ -2815,6 +2831,7 @@ async def update_delivery(
                             order_ref=item.order_ref,
                             product=item.product,
                             quantity=item.quantity,
+                            warehouse=getattr(item, "warehouse", None),
                             line_of_business=item.line_of_business,
                         )
                     )
@@ -3059,6 +3076,7 @@ async def send_delivery_to_accountant(
                 active_parties = [p for p in item.parties if p.moved_q > 0] if item.parties else []
                 if active_parties:
                     for party in active_parties:
+                        party_wh = party.warehouse or getattr(item, "warehouse", None)
                         items_to_insert.append(
                             DeliveryItems(
                                 delivery=data.delivery_id,
@@ -3067,7 +3085,7 @@ async def send_delivery_to_accountant(
                                 quantity=item.quantity,
                                 party=party.party,
                                 party_quantity=party.moved_q,
-                                warehouse=party.warehouse,
+                                warehouse=party_wh,
                                 line_of_business=item.line_of_business,
                             )
                         )
@@ -3078,6 +3096,7 @@ async def send_delivery_to_accountant(
                             order_ref=item.order_ref,
                             product=item.product,
                             quantity=item.quantity,
+                            warehouse=getattr(item, "warehouse", None),
                             line_of_business=item.line_of_business,
                         )
                     )

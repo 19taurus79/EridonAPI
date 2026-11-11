@@ -110,6 +110,7 @@ class ChangeDateRequest(BaseModel):
 class Party(BaseModel):
     moved_q: float
     party: str
+    warehouse: Optional[str] = None
 
 
 class DeliveryItem(BaseModel):
@@ -185,6 +186,7 @@ class UpdateItem(BaseModel):
     weight: float
     parties: List[UpdateParty]
     line_of_business: Optional[str] = None
+    warehouse: Optional[str] = None
 
 
 class UpdateDeliveryRequest(BaseModel):
