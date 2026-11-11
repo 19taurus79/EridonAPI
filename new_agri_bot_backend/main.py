@@ -2171,6 +2171,9 @@ async def send_delivery(
             created_by=effective_created_by,
             calendar_id=calendar_id,
             target_warehouse=data.target_warehouse,
+            is_accountant_sent=False,
+            accountant_sent_at=None,
+            accountant_name=None,
         )
         await new_delivery.save().run()
         logger.info(f"✅ Основна інформація по доставці ID: {new_delivery.id} збережена (автор: {effective_created_by}).")
@@ -2460,6 +2463,9 @@ async def split_delivery(
                 total_weight=new_total_weight,
                 status=original.status or "Створено",
                 created_by=original.created_by,
+                is_accountant_sent=False,
+                accountant_sent_at=None,
+                accountant_name=None,
             )
             await new_delivery.save().run()
             new_delivery_id = new_delivery.id
