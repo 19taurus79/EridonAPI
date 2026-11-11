@@ -3267,14 +3267,61 @@ async def send_delivery_to_accountant(
             res_mail = {"success": False, "error": "Email не вказано для цього бухгалтера"}
             warnings.append("Email не вказано для обраного бухгалтера")
 
-    # Перевіряємо, чи була реальна успішна відправка хоча б одним каналом (Telegram або Email)
+    target_delivery_ids = data.delivery_ids if data.delivery_ids else [data.delivery_id]
+
+    # Спеціальний режим: зняття позначки відправки бухгалтеру (скидання бейджа)
+    if "unmark" in data.channels:
+        try:
+            await Deliveries.update({
+                Deliveries.is_accountant_sent: False,
+                Deliveries.accountant_sent_at: None,
+                Deliveries.accountant_name: None
+            }).where(Deliveries.id.is_in(target_delivery_ids)).run()
+        except Exception as db_err:
+            logger.warning(f"Failed to reset accountant sent status in DB: {db_err}")
+
+        try:
+            await manager.broadcast({
+                "type": "DELIVERIES_BATCH_UPDATED",
+                "payload": {
+                    "delivery_ids": target_delivery_ids,
+                    "is_accountant_sent": False,
+                    "accountant_sent_at": None,
+                    "accountant_name": None
+                }
+            })
+        except Exception as ws_err:
+            logger.warning(f"Failed to broadcast accountant reset event via WebSocket: {ws_err}")
+
+        return {
+            "status": "ok",
+            "accountant": {
+                "id": str(accountant.id) if accountant else "",
+                "name": accountant.name if accountant else "",
+                "email": accountant.email if accountant else None,
+                "telegram_id": accountant.telegram_id if accountant else None,
+                "telegram_username": accountant.telegram_username if accountant else None
+            },
+            "is_accountant_sent": False,
+            "accountant_sent_at": None,
+            "accountant_name": None,
+            "delivery_ids": target_delivery_ids,
+            "telegram": {"success": False, "skipped": True},
+            "email": {"success": False, "skipped": True},
+            "mailto_url": mailto_url,
+            "warnings": warnings,
+            "printable_html": printable_html
+        }
+
+    # Перевіряємо, чи була реальна успішна відправка або ручне підтвердження ("manual" / "mail_client")
     is_actually_sent = bool(
+        ("manual" in data.channels) or
+        ("mail_client" in data.channels) or
         (res_tg and res_tg.get("success")) or 
         (res_mail and res_mail.get("success"))
     )
 
     now_ts = datetime.now()
-    target_delivery_ids = data.delivery_ids if data.delivery_ids else [data.delivery_id]
 
     # Фіксуємо передачу даних бухгалтеру в базі даних ТІЛЬКИ якщо дані реально відправлено
     if is_actually_sent:
