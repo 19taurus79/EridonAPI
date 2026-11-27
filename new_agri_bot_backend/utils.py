@@ -5,7 +5,7 @@ from dotenv import load_dotenv
 import os
 
 from .config import MANAGERS_ID, TELEGRAM_BOT_TOKEN, logger, SEND_NOTIFICATIONS  # Импорт из config.py
-from .tables import Users
+from .tables import Users, Accountants
 
 load_dotenv()
 
@@ -23,8 +23,24 @@ bot = Bot(TELEGRAM_BOT_TOKEN)
 
 
 async def send_message_to_managers():
-    """Отправляет сообщение всем менеджерам в Telegram или выводит в консоль в зависимости от режима."""
+    """Отправляет сообщение всем менеджерам в Telegram (исключая бухгалтеров) или выводит в консоль в зависимости от режима."""
     user_tg_id_list = await Users.select().where(Users.is_allowed == True).run()
+    accountants = await Accountants.select(
+        Accountants.telegram_id,
+        Accountants.telegram_username,
+    ).where(Accountants.is_active == True).run()
+
+    accountant_tg_ids = {
+        int(acc["telegram_id"])
+        for acc in accountants
+        if acc.get("telegram_id") is not None
+    }
+    accountant_usernames = {
+        acc["telegram_username"].strip().lstrip("@").lower()
+        for acc in accountants
+        if acc.get("telegram_username")
+    }
+
     now = datetime.now(KYIV_TZ)
     time_format = "%d-%m-%Y %H:%M:%S"
     message_text = f"Дані в боті оновлені.\nІ вони актуальні станом на… {now.strftime(time_format)}"
@@ -35,6 +51,11 @@ async def send_message_to_managers():
         telegram_id = user.get("telegram_id")
         if not telegram_id:
             logger.warning(f"Skipping user due to missing telegram_id: {user}")
+            continue
+
+        username = (user.get("username") or "").strip().lstrip("@").lower()
+        if int(telegram_id) in accountant_tg_ids or (username and username in accountant_usernames):
+            logger.info(f"Skipping accountant user (telegram_id={telegram_id}) from data update notification")
             continue
 
         old_status_msg_id = user.get("status_message_id")
