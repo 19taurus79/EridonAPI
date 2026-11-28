@@ -1,5 +1,6 @@
 import html
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from uuid import UUID
 from aiogram import Dispatcher, F
 from aiogram.filters import CommandStart
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -350,4 +351,177 @@ def setup_bot_handlers(dp: Dispatcher):
             parse_mode="HTML"
         )
         await callback.answer("Прив'язку скасовано.")
+
+    @dp.callback_query(F.data.startswith("dchat:history:") | F.data.startswith("dchat:compact:"))
+    async def handle_delivery_chat_history_toggle(callback: CallbackQuery):
+        """Розгортає або згортає останні повідомлення переписки по доставці прямо в боті"""
+        parts = callback.data.split(":", 3)
+        if len(parts) < 4:
+            await callback.answer("Некоректні дані", show_alert=True)
+            return
+
+        action = parts[1]
+        delivery_id = int(parts[2])
+        msg_uuid_str = parts[3]
+
+        try:
+            from .tables import Deliveries, DeliveryChatMessage
+            from .delivery_chat import (
+                build_delivery_chat_keyboard,
+                build_history_digest_lines,
+                format_delivery_card_text,
+                _get_delivery_order_refs,
+            )
+
+            delivery = await Deliveries.objects().where(Deliveries.id == delivery_id).first().run()
+            chat_msg = await DeliveryChatMessage.select().where(
+                DeliveryChatMessage.id == UUID(msg_uuid_str)
+            ).first().run()
+            if not delivery or not chat_msg:
+                await callback.answer("Заявку або повідомлення не знайдено", show_alert=True)
+                return
+
+            order_refs = await _get_delivery_order_refs(delivery_id)
+            total_msgs = await DeliveryChatMessage.count().where(
+                DeliveryChatMessage.delivery == delivery_id
+            ).run()
+
+            expand = action == "history"
+            history_lines = await build_history_digest_lines(delivery_id, limit=8) if expand else None
+
+            quoted_text = None
+            if chat_msg.get("reply_to_message_id"):
+                quoted = await DeliveryChatMessage.select(DeliveryChatMessage.message_text).where(
+                    DeliveryChatMessage.id == chat_msg["reply_to_message_id"]
+                ).first().run()
+                if quoted:
+                    quoted_text = quoted.get("message_text")
+
+            new_text = format_delivery_card_text(
+                delivery=delivery,
+                author_name=chat_msg.get("author_name") or "Користувач",
+                author_role=chat_msg.get("author_role") or "Користувач",
+                message_text=chat_msg.get("message_text") or "",
+                order_refs=order_refs,
+                quoted_text=quoted_text,
+                history_lines=history_lines,
+            )
+            new_kb = build_delivery_chat_keyboard(
+                delivery_id=delivery_id,
+                message_id=UUID(msg_uuid_str),
+                history_count=int(total_msgs or 0),
+                expanded=expand,
+            )
+
+            await callback.message.edit_text(
+                new_text,
+                parse_mode="HTML",
+                reply_markup=new_kb,
+            )
+            await callback.answer()
+        except Exception as e:
+            logger.error(f"❌ Помилка перемикання історії чату доставки #{delivery_id}: {e}")
+            await callback.answer("Не вдалося завантажити історію", show_alert=True)
+
+    @dp.callback_query(F.data.startswith("dchat:reply:"))
+    async def handle_delivery_chat_reply_btn(callback: CallbackQuery):
+        """Активує 15-хвилинну сесію відповіді на конкретну доставку без ручного Reply"""
+        parts = callback.data.split(":", 3)
+        if len(parts) < 4:
+            await callback.answer("Некоректні дані", show_alert=True)
+            return
+
+        delivery_id = int(parts[2])
+        msg_uuid = UUID(parts[3])
+        tg_id = callback.from_user.id
+
+        try:
+            from .tables import Deliveries, TelegramReplySession
+            from .delivery_chat import REPLY_SESSION_TTL_MINUTES
+
+            delivery = await Deliveries.objects().where(Deliveries.id == delivery_id).first().run()
+            if not delivery:
+                await callback.answer("Доставку не знайдено", show_alert=True)
+                return
+
+            now_utc = datetime.now(timezone.utc)
+            expires = now_utc + timedelta(minutes=REPLY_SESSION_TTL_MINUTES)
+
+            existing = await TelegramReplySession.objects().where(
+                TelegramReplySession.telegram_id == tg_id
+            ).first().run()
+            if existing:
+                await TelegramReplySession.update({
+                    TelegramReplySession.delivery: delivery_id,
+                    TelegramReplySession.reply_to_message_id: msg_uuid,
+                    TelegramReplySession.expires_at: expires,
+                    TelegramReplySession.updated_at: now_utc,
+                }).where(TelegramReplySession.telegram_id == tg_id).run()
+            else:
+                await TelegramReplySession(
+                    telegram_id=tg_id,
+                    delivery=delivery_id,
+                    reply_to_message_id=msg_uuid,
+                    expires_at=expires,
+                    updated_at=now_utc,
+                ).save().run()
+
+            cancel_kb = InlineKeyboardMarkup(inline_keyboard=[[
+                InlineKeyboardButton(text="❌ Скасувати", callback_data="dchat:cancel_reply")
+            ]])
+            await callback.message.answer(
+                f"✍️ <b>Напишіть відповідь для доставки #{delivery_id}</b>\n"
+                f"👤 Клієнт: <b>{html.escape(str(delivery.client or ''))}</b>\n\n"
+                f"Наступне ваше повідомлення у цей чат буде додане до історії заявки.",
+                parse_mode="HTML",
+                reply_markup=cancel_kb,
+            )
+            await callback.answer("Режим відповіді активовано")
+        except Exception as e:
+            logger.error(f"❌ Помилка активації відповіді на доставку #{delivery_id}: {e}")
+            await callback.answer("Помилка активації відповіді", show_alert=True)
+
+    @dp.callback_query(F.data == "dchat:cancel_reply")
+    async def handle_delivery_chat_cancel_reply(callback: CallbackQuery):
+        try:
+            from .tables import TelegramReplySession
+            await TelegramReplySession.delete().where(
+                TelegramReplySession.telegram_id == callback.from_user.id
+            ).run()
+            await callback.message.edit_text("❌ Режим відповіді скасовано.")
+            await callback.answer()
+        except Exception as e:
+            logger.warning(f"Помилка скасування відповіді: {e}")
+
+    @dp.message(F.text & ~F.text.startswith("/") & ~F.text.regexp(r"^\d{6}$"))
+    async def handle_delivery_chat_text_reply(message):
+        """Приймає текстову відповідь у Telegram (через Reply або активну сесію) і записує в історію доставки"""
+        try:
+            from .delivery_chat import handle_incoming_telegram_reply
+            from .tables import DeliveryTelegramLink
+
+            reply_tg_msg_id = message.reply_to_message.message_id if message.reply_to_message else None
+            result = await handle_incoming_telegram_reply(
+                tg_chat_id=message.chat.id,
+                sender_tg_id=message.from_user.id,
+                text=message.text,
+                reply_to_tg_message_id=reply_tg_msg_id,
+            )
+            if not result:
+                return
+
+            delivery_id, client_name = result
+            confirm_msg = await message.reply(
+                f"✅ Відповідь додано до доставки <b>#{delivery_id}</b> ({html.escape(client_name)})",
+                parse_mode="HTML",
+            )
+            # Прив'язуємо також підтвердження бота, щоб на нього теж можна було робити Reply
+            await DeliveryTelegramLink(
+                delivery=delivery_id,
+                chat_message=None,
+                tg_chat_id=message.chat.id,
+                tg_message_id=confirm_msg.message_id,
+            ).save().run()
+        except Exception as e:
+            logger.error(f"❌ Помилка обробки відповіді в чаті доставки з Telegram: {e}")
 

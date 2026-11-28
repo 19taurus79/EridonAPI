@@ -466,3 +466,57 @@ class UserOAuthLink(Table):
     @classmethod
     def get_readable(cls):
         return Readable(template="%s <-> %s", columns=[cls.telegram_id, cls.oauth_sub])
+
+
+class DeliveryChatMessage(Table):
+    """Повідомлення чату та системні події у контексті заявки на доставку"""
+
+    id = UUID(primary_key=True)
+    delivery = ForeignKey(references=Deliveries, on_delete=OnDelete.cascade, index=True)
+    event_type = Varchar(length=30, default="message")
+    source = Varchar(length=20, default="web")
+    author_telegram_id = BigInt(null=True, index=True)
+    author_name = Varchar(length=255, required=True)
+    author_role = Varchar(length=50, default="Користувач")
+    message_text = Text(required=True)
+    reply_to_message_id = ForeignKey(references="self", on_delete=OnDelete.set_null, null=True)
+    telegram_delivery_status = Varchar(length=20, default="saved")
+    telegram_error = Text(null=True)
+    is_edited = Boolean(default=False)
+    created_at = Timestamptz(default=TimestamptzNow())
+    updated_at = Timestamptz(default=TimestamptzNow())
+
+    @classmethod
+    def get_readable(cls):
+        return Readable(template="%s", columns=[cls.message_text])
+
+
+class DeliveryTelegramLink(Table):
+    """Зв'язок Telegram message_id із заявкою на доставку для маршрутизації Reply"""
+
+    id = UUID(primary_key=True)
+    delivery = ForeignKey(references=Deliveries, on_delete=OnDelete.cascade, index=True)
+    chat_message = ForeignKey(references=DeliveryChatMessage, on_delete=OnDelete.cascade, null=True)
+    tg_chat_id = BigInt(index=True, required=True)
+    tg_message_id = BigInt(index=True, required=True)
+    created_at = Timestamptz(default=TimestamptzNow())
+
+
+class DeliveryChatRead(Table):
+    """Час останнього прочитання чату доставки конкретним користувачем"""
+
+    id = UUID(primary_key=True)
+    delivery = ForeignKey(references=Deliveries, on_delete=OnDelete.cascade, index=True)
+    user_telegram_id = BigInt(index=True, required=True)
+    last_read_at = Timestamptz(default=TimestamptzNow())
+
+
+class TelegramReplySession(Table):
+    """Активна сесія відповіді менеджера або логіста у Telegram-боті для конкретної доставки"""
+
+    telegram_id = BigInt(primary_key=True)
+    delivery = ForeignKey(references=Deliveries, on_delete=OnDelete.cascade)
+    reply_to_message_id = UUID(null=True)
+    expires_at = Timestamptz(required=True)
+    updated_at = Timestamptz(default=TimestamptzNow())
+

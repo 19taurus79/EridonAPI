@@ -108,6 +108,11 @@ from .cache import cached_endpoint, db_cache
 from .bi import router as bi_router
 from .bi_pandas import router as bi_pandas_router
 from .order_chat import router as chat_router
+from .delivery_chat import (
+    router as delivery_chat_router,
+    ensure_delivery_chat_tables,
+    record_delivery_system_event,
+)
 from .notification import router as notification_router
 from .nova_poshta import router as nova_poshta_router, call_np_api
 from .warehouse_directory_api import router as warehouse_directory_router
@@ -292,6 +297,12 @@ async def lifespan(app: FastAPI):
         await ScheduledDeletions.create_table(if_not_exists=True).run()
     except Exception as e:
         logger.error(f"Failed to ensure ScheduledDeletions table: {e}")
+
+    # Перевірка наявності таблиць чату доставок
+    try:
+        await ensure_delivery_chat_tables()
+    except Exception as e:
+        logger.warning(f"Failed to ensure delivery chat tables: {e}")
 
     # Ініціалізація планувальника повідомлень
     setup_scheduler()
@@ -496,6 +507,7 @@ app.include_router(data_retrieval_router)
 app.include_router(bi_router)
 app.include_router(bi_pandas_router)
 app.include_router(chat_router)
+app.include_router(delivery_chat_router)
 app.include_router(notification_router)
 app.include_router(nova_poshta_router)
 app.include_router(warehouse_directory_router)
@@ -2252,6 +2264,17 @@ async def send_delivery(
 
     
     # 5. Уведомление через WebSocket
+    await record_delivery_system_event(
+        delivery_id=new_delivery.id,
+        event_type="delivery_created",
+        message_text=(
+            f"Створено заявку на доставку ({data.status or 'Створено'}, "
+            f"дата: {data.date}, вага: {data.total_weight} кг)"
+        ),
+        actor_telegram_id=telegram_id,
+        actor_name=actor_display,
+    )
+
     await manager.broadcast({
         "type": "DELIVERY_CREATED",
         "payload": {"id": new_delivery.id, "client": data.client}
@@ -2576,6 +2599,22 @@ async def split_delivery(
             warnings.append(f"Помилка Telegram: {e}")
 
     # WebSocket
+    await record_delivery_system_event(
+        delivery_id=new_delivery_id,
+        event_type="delivery_split",
+        message_text=f"Створено шляхом розділення заявки #{data.delivery_id}",
+        actor_telegram_id=telegram_id,
+        actor_name=data.actor_name or "Логіст",
+    )
+    if not original_deleted:
+        await record_delivery_system_event(
+            delivery_id=data.delivery_id,
+            event_type="delivery_split",
+            message_text=f"Частину товарів перенесено у нову доставку #{new_delivery_id}",
+            actor_telegram_id=telegram_id,
+            actor_name=data.actor_name or "Логіст",
+        )
+
     await manager.broadcast({
         "type": "DELIVERY_SPLIT",
         "payload": {
@@ -2888,6 +2927,22 @@ async def update_delivery(
                     logger.warning(f"Error sending in-progress message to manager: {tg_err}")
 
         # 5. Уведомление через WebSocket
+        if status_changed:
+            actor_uid = None
+            try:
+                u_json = parsed_init_data.get("user")
+                if u_json:
+                    actor_uid = json.loads(u_json).get("id")
+            except Exception:
+                pass
+            await record_delivery_system_event(
+                delivery_id=delivery_data.id,
+                event_type="status_changed",
+                message_text=f"Статус змінено: «{old_status}» ➔ «{data.status}»",
+                actor_telegram_id=actor_uid,
+                actor_name=data.actor_name or "Користувач",
+            )
+
         await manager.broadcast({
             "type": "DELIVERY_UPDATED",
             "payload": {"id": data.delivery_id, "status": data.status}
@@ -3360,6 +3415,14 @@ async def send_delivery_to_accountant(
             logger.warning(f"Failed to update accountant sent status in DB: {db_err}")
 
         # Сповіщаємо всіх підключених логістів через WebSocket в реальному часі
+        for target_deliv_id in target_delivery_ids:
+            await record_delivery_system_event(
+                delivery_id=target_deliv_id,
+                event_type="accountant_sent",
+                message_text=f"Дані передано бухгалтеру: {accountant.name}",
+                actor_name="Система",
+            )
+
         try:
             await manager.broadcast({
                 "type": "DELIVERIES_BATCH_UPDATED",
@@ -3571,6 +3634,16 @@ async def batch_update_deliveries(
 
                 if changes:
                     await delivery.save().run()
+                    await record_delivery_system_event(
+                        delivery_id=delivery.id,
+                        event_type="status_changed" if data.status else "date_changed",
+                        message_text="Масове оновлення: " + ", ".join(
+                            c.replace("<b>", "").replace("</b>", "").replace("<code>", "").replace("</code>", "")
+                            for c in changes
+                        ),
+                        actor_telegram_id=user_id,
+                        actor_name=actor_name,
+                    )
                     
                     # Сповіщення логістам (видаляє старі повідомлення)
                     if data.status and data.new_date:
@@ -3692,6 +3765,14 @@ async def change_delivery_date(
                     logger.warning(f"Error notifying manager about date change: {tg_err}")
 
         # 5. Уведомление через WebSocket
+        await record_delivery_system_event(
+            delivery_id=delivery.id,
+            event_type="date_changed",
+            message_text=f"Дату доставки змінено: {old_date} ➔ {new_date_obj}",
+            actor_telegram_id=user_id,
+            actor_name=actor_name,
+        )
+
         await manager.broadcast({
             "type": "DELIVERY_UPDATED",
             "payload": {"id": delivery.id, "delivery_date": str(new_date_obj)}
