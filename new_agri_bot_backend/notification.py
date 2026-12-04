@@ -109,7 +109,7 @@ router = APIRouter(prefix="/orders", tags=["09. Чат та Коментарі �
 
 
 @router.post(
-    "/{order_ref}/chat/messages/{message_id}/notify",
+    "/{order_ref:path}/chat/messages/{message_id}/notify",
     dependencies=[Depends(check_not_guest)],
     summary="Надіслати Telegram-сповіщення про повідомлення в чаті",
     description="Службовий ендпоінт надсилання персонального Telegram-сповіщення відповідальним логістам або автору замовлення з кнопкою швидкого переходу у відповідний чат у додатку.",

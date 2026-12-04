@@ -47,7 +47,7 @@ router = APIRouter(
 
 # Отримання повідомлень
 @router.get(
-    "/{order_ref}/chat/messages",
+    "/{order_ref:path}/chat/messages",
     response_model=List[ChatMessageResponse],
     summary="Історія повідомлень чату замовлення",
     description="Повертає повну хронологічну стрічку повідомлень внутрішнього чату замовлення між менеджером та логістами/бухгалтерією з деталями автора та репліками.",
@@ -68,7 +68,7 @@ async def get_chat_messages(
 
 # Створення повідомлення
 @router.post(
-    "/{order_ref}/chat/messages",
+    "/{order_ref:path}/chat/messages",
     response_model=ChatMessageResponse,
     dependencies=[Depends(check_not_guest)],
     summary="Надіслати повідомлення у чат замовлення",
@@ -110,7 +110,7 @@ async def create_chat_message(
 
 # Редагування повідомлення
 @router.put(
-    "/{order_ref}/chat/messages/{message_id}",
+    "/{order_ref:path}/chat/messages/{message_id}",
     response_model=ChatMessageResponse,
     dependencies=[Depends(check_not_guest)],
     summary="Редагувати повідомлення у чаті замовлення",
@@ -159,7 +159,7 @@ async def update_chat_message(
 
 # Видалення повідомлення
 @router.delete(
-    "/{order_ref}/chat/messages/{message_id}",
+    "/{order_ref:path}/chat/messages/{message_id}",
     dependencies=[Depends(check_not_guest)],
     summary="Видалити повідомлення з чату замовлення",
     description="Видаляє повідомлення з чату замовлення (дозволено автору повідомлення або адміністратору).",
