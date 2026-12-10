@@ -330,6 +330,7 @@ class Deliveries(Table):
     longitude = Real(null=True)
     created_by = BigInt(null=True)
     status = Varchar(length=50, default="Створено")
+    previous_status = Varchar(length=50, null=True)
     created_at = Timestamp(default=TimestampNow())
     calendar_id = Varchar(null=True)
     ttn = Varchar(length=255, null=True)

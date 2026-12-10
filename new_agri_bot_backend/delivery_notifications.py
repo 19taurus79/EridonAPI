@@ -5,6 +5,8 @@ from .tables import DeliveryNotifications, Deliveries
 import html
 import logging
 import os
+import re
+from typing import Any, Dict, Optional
 
 logger = logging.getLogger("agri_bot")
 
@@ -500,6 +502,222 @@ async def notify_np_details_filled(delivery: Deliveries, actor_name: str = None)
             logger.info(f"✅ Сповіщення про заповнення НП надіслано логісту/адміну {admin_id}")
         except Exception as e:
             logger.error(f"❌ Помилка надсилання сповіщення про заповнення НП отримувачу {admin_id}: {e}")
+
+
+def compose_client_address_text(client_address: Optional[Dict[str, Any]]) -> str:
+    """Формує текстову адресу із запису довідника ClientAddress."""
+    if not client_address:
+        return ""
+
+    parts = []
+    region = str(client_address.get("region") or "").strip()
+    area = str(client_address.get("area") or "").strip()
+    commune = str(client_address.get("commune") or "").strip()
+    city = str(client_address.get("city") or "").strip()
+
+    if region and region.lower() != "undefined":
+        parts.append(f"{region} обл.")
+    if area and area.lower() != "undefined":
+        parts.append(f"{area} район")
+    if commune and commune.lower() != "undefined":
+        parts.append(f"{commune} громада")
+    if city and city.lower() != "undefined":
+        parts.append(city)
+
+    if parts:
+        return ", ".join(parts)
+
+    return str(client_address.get("address") or "").strip()
+
+
+def strip_pickup_comment_prefix(comment: Optional[str]) -> str:
+    """
+    Видаляє технічні префікси самовивозу та службові рядки запиту логіста,
+    залишаючи коментар менеджера.
+    """
+    if not comment:
+        return ""
+
+    cleaned = comment.strip()
+    # 1. Формат із ТТН: "САМОВИВІЗ (ТТН, ...). ... Адреса: ..."
+    cleaned = re.sub(
+        r"^САМОВИВІЗ\s*\([^)]*\)[^\n]*(?:\n\n|\n|$)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    # 2. Звичайний формат: "САМОВИВІЗ." / "САМОВИВІЗ:" / "САМОВИВІЗ "
+    cleaned = re.sub(r"^САМОВИВІЗ[.:!\s-]*", "", cleaned, flags=re.IGNORECASE)
+    # 3. Службові нотатки логіста при запиті даних ("[Логіст ...]: ...")
+    lines = [
+        line
+        for line in cleaned.split("\n")
+        if not re.match(r"^\s*\[Логіст[^\]]*\]:", line, flags=re.IGNORECASE)
+    ]
+    return "\n".join(lines).strip()
+
+
+def resolve_restored_delivery_status(previous_status: Optional[str]) -> str:
+    """Повертає 'В роботі', якщо заявка вже була в роботі до запиту; інакше 'Створено'."""
+    lower = (previous_status or "").strip().lower()
+    if lower in ("в роботі", "inprogress"):
+        return "В роботі"
+    return "Створено"
+
+
+def _has_valid_coordinates(client_address: Optional[Dict[str, Any]]) -> bool:
+    if not client_address:
+        return False
+    try:
+        lat = float(client_address.get("latitude") or 0)
+        lng = float(client_address.get("longitude") or 0)
+        return lat != 0.0 and lng != 0.0
+    except (TypeError, ValueError):
+        return False
+
+
+async def notify_request_delivery_details_to_manager(
+    delivery: Deliveries,
+    manager_tg_id: int,
+    comment: Optional[str] = None,
+    client_address: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """
+    Надсилає менеджеру запит на уточнення/підтвердження адреси та контакту
+    для переведення заявки із самовивозу на звичайну доставку.
+    Якщо у базі вже є валідні адреса, координати, контакт і телефон — додає кнопку
+    швидкого підтвердження в 1 клік, а також кнопку Mini App для редагування.
+    """
+    if not SEND_NOTIFICATIONS:
+        logger.info("🔇 Сповіщення вимкнено (SEND_NOTIFICATIONS=false). notify_request_delivery_details_to_manager пропущено.")
+        return False
+
+    if not manager_tg_id:
+        logger.warning(f"⚠️ Немає telegram_id менеджера для доставки {delivery.id}.")
+        return False
+
+    base_url = (
+        os.getenv("WEBAPP_URL") or "https://telegram-mini-app-six-inky.vercel.app"
+    ).rstrip("/").replace("localhost", "127.0.0.1")
+    fill_url = f"{base_url}/delivery/fill/{delivery.id}"
+
+    db_address = compose_client_address_text(client_address)
+    has_coords = _has_valid_coordinates(client_address)
+    db_contact = (getattr(delivery, "contact", None) or "").strip() or str(
+        (client_address or {}).get("representative") or ""
+    ).strip()
+    db_phone = (getattr(delivery, "phone", None) or "").strip() or str(
+        (client_address or {}).get("phone1") or ""
+    ).strip()
+
+    can_quick_confirm = bool(db_address and has_coords and db_contact and db_phone)
+
+    rows = []
+    if can_quick_confirm:
+        rows.append([
+            InlineKeyboardButton(
+                text="✅ Підтвердити дані з бази",
+                callback_data=f"confirm_delivery_db:{delivery.id}",
+            )
+        ])
+        edit_btn_text = "✏️ Змінити / перевірити в Mini App"
+    else:
+        edit_btn_text = "📝 Вказати адресу та контакт"
+
+    if fill_url.startswith("https"):
+        rows.append([InlineKeyboardButton(text=edit_btn_text, web_app=WebAppInfo(url=fill_url))])
+    else:
+        rows.append([InlineKeyboardButton(text=edit_btn_text, url=fill_url)])
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    safe_client = html.escape(delivery.client or "")
+    text = (
+        f"🚚 <b>Потрібні дані для переведення на звичайну доставку!</b>\n\n"
+        f"🆔 Заявка: <b>№{delivery.id}</b>\n"
+        f"👤 Клієнт: <b>{safe_client}</b>\n"
+        f"📅 Дата доставки: <b>{delivery.delivery_date or 'Не вказана'}</b>\n"
+        f"⚖️ Вага: <b>{delivery.total_weight or 0} кг</b>\n"
+    )
+
+    if db_address or db_contact or db_phone:
+        text += "\n📋 <b>Дані у базі (перевірте актуальність):</b>\n"
+        text += f"📍 Адреса: <b>{html.escape(db_address) if db_address else 'Відсутня'}</b>"
+        if db_address and not has_coords:
+            text += " <i>(немає координат на карті)</i>"
+        text += "\n"
+        text += f"👤 Контакт: <b>{html.escape(db_contact) if db_contact else 'Не вказано'}</b>\n"
+        text += f"📞 Телефон: <b>{html.escape(db_phone) if db_phone else 'Не вказано'}</b>\n"
+
+    if comment and comment.strip():
+        text += f"\n💬 <b>Коментар логіста:</b> <i>{html.escape(comment.strip())}</i>\n"
+
+    if can_quick_confirm:
+        text += "\nЯкщо ці дані актуальні — підтвердьте в 1 клік або відредагуйте через Mini App:"
+    else:
+        text += "\nБудь ласка, вкажіть точну адресу на карті, контактну особу та телефон через Mini App:"
+
+    try:
+        msg = await bot.send_message(
+            chat_id=manager_tg_id,
+            text=text,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+        new_note = DeliveryNotifications(
+            delivery_id=delivery.id,
+            telegram_id=manager_tg_id,
+            message_id=msg.message_id,
+            event_type="request_delivery_details",
+        )
+        await new_note.save().run()
+        logger.info(
+            f"✅ Запит даних доставки №{delivery.id} надіслано менеджеру {manager_tg_id}."
+        )
+        return True
+    except Exception as e:
+        logger.error(
+            f"❌ Помилка надсилання запиту даних доставки №{delivery.id} менеджеру {manager_tg_id}: {e}"
+        )
+        return False
+
+
+async def notify_delivery_details_filled(delivery: Deliveries, actor_name: Optional[str] = None):
+    """Сповістити всіх логістів та адмінів, що менеджер підтвердив/заповнив адресу та контакт доставки."""
+    if not SEND_NOTIFICATIONS:
+        logger.info("🔇 Сповіщення вимкнено (SEND_NOTIFICATIONS=false). notify_delivery_details_filled пропущено.")
+        return
+
+    safe_client = html.escape(delivery.client or "")
+    safe_address = html.escape(delivery.address or "Не вказано")
+    safe_contact = html.escape(delivery.contact or "")
+    safe_phone = html.escape(delivery.phone or "")
+    safe_status = html.escape(delivery.status or "Створено")
+    actor_info = f"\n👤 Підтвердив: <b>{html.escape(actor_name)}</b>" if actor_name else ""
+
+    text = (
+        f"🚚 <b>Дані для доставки підтверджено!</b>\n\n"
+        f"🆔 Заявка: <b>№{delivery.id}</b> ({safe_status})\n"
+        f"👤 Клієнт: <b>{safe_client}</b>{actor_info}\n"
+        f"📍 Адреса: <b>{safe_address}</b>\n"
+        f"📞 Отримувач: <b>{safe_contact} {safe_phone}</b>\n"
+    )
+    if delivery.comment:
+        text += f"📝 Коментар: <i>{html.escape(delivery.comment)}</i>\n"
+
+    for admin_id in ALL_RECIPIENTS:
+        try:
+            msg = await bot.send_message(chat_id=admin_id, text=text, parse_mode="HTML")
+            new_note = DeliveryNotifications(
+                delivery_id=delivery.id,
+                telegram_id=admin_id,
+                message_id=msg.message_id,
+                event_type="delivery_filled",
+            )
+            await new_note.save().run()
+            logger.info(f"✅ Сповіщення про заповнення адреси доставки №{delivery.id} надіслано {admin_id}")
+        except Exception as e:
+            logger.error(f"❌ Помилка надсилання сповіщення про заповнення доставки {admin_id}: {e}")
 
 
 

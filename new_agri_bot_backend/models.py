@@ -215,6 +215,12 @@ class RequestNPDetailsRequest(BaseModel):
     comment: Optional[str] = None
 
 
+class RequestDeliveryDetailsRequest(BaseModel):
+    delivery_id: int
+    comment: Optional[str] = None
+    previous_status: Optional[str] = None
+
+
 class BatchUpdateDeliveryRequest(BaseModel):
     delivery_ids: List[int]
     status: Optional[str] = None

@@ -41,6 +41,7 @@ from .models import (
     MapLoBRequest,
     ChangeDeliveryDateRequest,
     RequestNPDetailsRequest,
+    RequestDeliveryDetailsRequest,
     CreateCommentRequest,
     UpdateCommentRequest,
     CommentResponse,
@@ -112,6 +113,7 @@ from .delivery_chat import (
     router as delivery_chat_router,
     ensure_delivery_chat_tables,
     record_delivery_system_event,
+    resolve_delivery_manager_info,
 )
 from .notification import router as notification_router
 from .nova_poshta import router as nova_poshta_router, call_np_api
@@ -126,7 +128,9 @@ from .delivery_notifications import (
     notify_delivery_date_change, 
     ALL_RECIPIENTS,
     notify_request_np_details_to_manager,
-    notify_np_details_filled
+    notify_np_details_filled,
+    notify_request_delivery_details_to_manager,
+    notify_delivery_details_filled,
 )
 from .error_notifier import notify_admins_error
 
@@ -303,6 +307,14 @@ async def lifespan(app: FastAPI):
         await ensure_delivery_chat_tables()
     except Exception as e:
         logger.warning(f"Failed to ensure delivery chat tables: {e}")
+
+    # Гарантуємо наявність колонки previous_status у таблиці Deliveries
+    try:
+        await Deliveries.raw(
+            f"ALTER TABLE {Deliveries._meta.tablename} ADD COLUMN IF NOT EXISTS previous_status VARCHAR(50);"
+        ).run()
+    except Exception as e:
+        logger.warning(f"Failed to ensure Deliveries.previous_status column: {e}")
 
     # Ініціалізація планувальника повідомлень
     setup_scheduler()
@@ -1656,6 +1668,105 @@ async def request_np_details(
     return {"status": "success", "message": "Запит успішно надіслано менеджеру"}
 
 
+@app.post(
+    "/delivery/request_delivery_details",
+    tags=["05. Доставка та Логістичний Календар"],
+    summary="Запит адреси та контакту у менеджера для переведення самовивозу на доставку (Telegram)",
+    description="Переводить заявку в статус 'Потрібні дані доставки', зберігає попередній статус і надсилає менеджеру запит у Telegram із кнопкою Mini App та (за наявності даних у БД) кнопкою швидкого підтвердження.",
+    dependencies=[Depends(check_not_guest)],
+)
+async def request_delivery_details(
+    data: RequestDeliveryDetailsRequest,
+    X_Telegram_Init_Data: str = Header(),
+):
+    parsed_init_data = check_telegram_auth(X_Telegram_Init_Data)
+    if not parsed_init_data:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    delivery = await Deliveries.objects().where(Deliveries.id == data.delivery_id).first().run()
+    if not delivery:
+        raise HTTPException(status_code=404, detail="Delivery not found")
+
+    old_status = delivery.status
+    prev_status = (data.previous_status or delivery.status or "").strip()
+    if prev_status and prev_status != "Потрібні дані доставки":
+        delivery.previous_status = prev_status
+
+    delivery.status = "Потрібні дані доставки"
+
+    user_name = "Логіст"
+    user_id = None
+    user_data_json = parsed_init_data.get("user")
+    if user_data_json:
+        try:
+            user_obj = json.loads(user_data_json)
+            user_id = user_obj.get("id")
+            first_name = user_obj.get("first_name", "")
+            last_name = user_obj.get("last_name", "")
+            full_name = f"{first_name} {last_name}".strip()
+            if full_name:
+                user_name = full_name
+        except Exception:
+            pass
+
+    if data.comment and data.comment.strip():
+        note = f"\n[Логіст {user_name}]: {data.comment.strip()}"
+        delivery.comment = (delivery.comment or "") + note
+
+    await delivery.save().run()
+
+    telegram_sent = False
+    try:
+        manager_tg_id, manager_linked, _ = await resolve_delivery_manager_info(delivery)
+        if manager_tg_id and manager_linked:
+            client_address = await ClientAddress.select().where(
+                ClientAddress.client == delivery.client
+            ).first().run()
+            telegram_sent = await notify_request_delivery_details_to_manager(
+                delivery=delivery,
+                manager_tg_id=manager_tg_id,
+                comment=data.comment,
+                client_address=client_address,
+            )
+    except Exception as e:
+        logger.error(f"Помилка надсилання запиту даних доставки менеджеру: {e}")
+
+    try:
+        event_text = f"Запит адреси та контакту у менеджера («{old_status}» ➔ «Потрібні дані доставки»)"
+        if data.comment and data.comment.strip():
+            event_text += f": {data.comment.strip()}"
+        await record_delivery_system_event(
+            delivery_id=delivery.id,
+            event_type="status_changed",
+            message_text=event_text,
+            actor_telegram_id=user_id,
+            actor_name=user_name,
+        )
+    except Exception as e:
+        logger.warning(f"Помилка запису системної події запиту даних доставки: {e}")
+
+    try:
+        await notify_delivery_status_change(
+            delivery=delivery,
+            status="Потрібні дані доставки",
+            actor_name=user_name,
+            actor_id=user_id,
+        )
+    except Exception as e:
+        logger.error(f"Помилка сповіщення логістів про статус 'Потрібні дані доставки': {e}")
+
+    await manager.broadcast({
+        "type": "DELIVERY_UPDATED",
+        "payload": {"id": delivery.id, "status": "Потрібні дані доставки"},
+    })
+
+    return {
+        "status": "success",
+        "message": "Запит успішно надіслано менеджеру",
+        "telegram_sent": telegram_sent,
+    }
+
+
 @app.get(
     "/delivery/get_data_for_delivery",
     tags=["05. Доставка та Логістичний Календар"],
@@ -2712,6 +2823,12 @@ async def update_delivery(
                         delivery=delivery_data,
                         actor_name=data.actor_name
                     )
+                elif old_status == "Потрібні дані доставки" and data.status in ["Створено", "В роботі"]:
+                    delivery_data.previous_status = None
+                    await notify_delivery_details_filled(
+                        delivery=delivery_data,
+                        actor_name=data.actor_name
+                    )
                 else:
                     await notify_delivery_status_change(
                         delivery=delivery_data, 
@@ -2892,7 +3009,7 @@ async def update_delivery(
                 }
 
         # Надіслати сповіщення менеджеру про взяття в роботу (робиться в кінці, коли DeliveryItems вже збережені)
-        if data.status == 'В роботі':
+        if data.status == 'В роботі' and old_status != "Потрібні дані доставки":
             # Планування нагадування для Нової Пошти через 15 хвилин
             if status_changed:
                 try:

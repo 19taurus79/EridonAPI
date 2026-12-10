@@ -525,3 +525,132 @@ def setup_bot_handlers(dp: Dispatcher):
         except Exception as e:
             logger.error(f"❌ Помилка обробки відповіді в чаті доставки з Telegram: {e}")
 
+    @dp.callback_query(F.data.startswith("confirm_delivery_db:"))
+    async def handle_confirm_delivery_db(callback: CallbackQuery):
+        """Підтверджує адресу, координати та контакт клієнта з бази в 1 клік для переведення із самовивозу."""
+        try:
+            delivery_id = int(callback.data.split(":", 1)[1])
+        except (IndexError, ValueError):
+            await callback.answer("Некоректний ID доставки", show_alert=True)
+            return
+
+        tg_id = callback.from_user.id
+        user = await Users.objects().where(Users.telegram_id == tg_id).first().run()
+        if not user or not user.is_allowed or getattr(user, "is_guest", False):
+            await callback.answer("❌ Доступ заборонено.", show_alert=True)
+            return
+
+        try:
+            from .tables import Deliveries, ClientAddress
+            from .delivery_notifications import (
+                compose_client_address_text,
+                strip_pickup_comment_prefix,
+                resolve_restored_delivery_status,
+                notify_delivery_details_filled,
+            )
+            from .delivery_chat import record_delivery_system_event
+            from .websocket_manager import manager as ws_manager
+
+            delivery = await Deliveries.objects().where(Deliveries.id == delivery_id).first().run()
+            if not delivery:
+                await callback.answer("Заявку не знайдено", show_alert=True)
+                return
+
+            addr_lower = (delivery.address or "").lower()
+            status_lower = (delivery.status or "").lower()
+            if (
+                delivery.status != "Потрібні дані доставки"
+                and "самовив" not in addr_lower
+                and "самовив" not in status_lower
+            ):
+                await callback.answer("Ця заявка вже переведена на доставку.", show_alert=True)
+                try:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+                except Exception:
+                    pass
+                return
+
+            client_address = await ClientAddress.select().where(
+                ClientAddress.client == delivery.client
+            ).first().run()
+
+            db_address = compose_client_address_text(client_address)
+            try:
+                lat = float((client_address or {}).get("latitude") or 0)
+                lng = float((client_address or {}).get("longitude") or 0)
+            except (TypeError, ValueError):
+                lat, lng = 0.0, 0.0
+
+            contact = (delivery.contact or "").strip() or str(
+                (client_address or {}).get("representative") or ""
+            ).strip()
+            phone = (delivery.phone or "").strip() or str(
+                (client_address or {}).get("phone1") or ""
+            ).strip()
+
+            if not db_address or lat == 0.0 or lng == 0.0 or not contact or not phone:
+                await callback.answer(
+                    "⚠️ У базі не вистачає адреси, координат або контакту. Відкрийте Mini App.",
+                    show_alert=True,
+                )
+                return
+
+            target_status = resolve_restored_delivery_status(delivery.previous_status)
+            delivery.address = db_address
+            delivery.latitude = lat
+            delivery.longitude = lng
+            delivery.contact = contact
+            delivery.phone = phone
+            delivery.comment = strip_pickup_comment_prefix(delivery.comment)
+            delivery.status = target_status
+            delivery.previous_status = None
+            await delivery.save().run()
+
+            actor_name = (
+                (user.full_name_for_orders or "").strip()
+                or f"{user.first_name or ''} {user.last_name or ''}".strip()
+                or "Менеджер"
+            )
+
+            try:
+                await record_delivery_system_event(
+                    delivery_id=delivery.id,
+                    event_type="status_changed",
+                    message_text=(
+                        f"Підтверджено дані доставки з бази (1 клік): {db_address}, "
+                        f"{contact} ({phone}). Статус: «{target_status}»"
+                    ),
+                    actor_telegram_id=tg_id,
+                    actor_name=actor_name,
+                )
+            except Exception as ev_err:
+                logger.warning(f"Помилка запису системної події confirm_delivery_db: {ev_err}")
+
+            try:
+                await notify_delivery_details_filled(delivery=delivery, actor_name=actor_name)
+            except Exception as notif_err:
+                logger.warning(f"Помилка сповіщення логістів у confirm_delivery_db: {notif_err}")
+
+            await ws_manager.broadcast({
+                "type": "DELIVERY_UPDATED",
+                "payload": {"id": delivery.id, "status": target_status},
+            })
+
+            confirmed_text = (
+                f"✅ <b>Дані доставки №{delivery.id} підтверджено!</b>\n\n"
+                f"👤 Клієнт: <b>{html.escape(delivery.client or '')}</b>\n"
+                f"📍 Адреса: <b>{html.escape(db_address)}</b>\n"
+                f"📞 Отримувач: <b>{html.escape(contact)} ({html.escape(phone)})</b>\n"
+                f"🔄 Статус: <b>{html.escape(target_status)}</b>"
+            )
+            try:
+                await callback.message.edit_text(confirmed_text, parse_mode="HTML")
+            except Exception:
+                pass
+
+            await callback.answer("✅ Дані доставки підтверджено!")
+        except Exception as e:
+            logger.error(f"❌ Помилка в handle_confirm_delivery_db для #{delivery_id}: {e}")
+            await callback.answer("❌ Помилка підтвердження", show_alert=True)
+
+
