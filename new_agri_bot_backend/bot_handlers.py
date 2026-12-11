@@ -547,6 +547,7 @@ def setup_bot_handlers(dp: Dispatcher):
                 strip_pickup_comment_prefix,
                 resolve_restored_delivery_status,
                 notify_delivery_details_filled,
+                find_client_address_by_name,
             )
             from .delivery_chat import record_delivery_system_event
             from .websocket_manager import manager as ws_manager
@@ -570,9 +571,7 @@ def setup_bot_handlers(dp: Dispatcher):
                     pass
                 return
 
-            client_address = await ClientAddress.select().where(
-                ClientAddress.client == delivery.client
-            ).first().run()
+            client_address = await find_client_address_by_name(delivery.client)
 
             db_address = compose_client_address_text(client_address)
             try:

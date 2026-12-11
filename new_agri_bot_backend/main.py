@@ -131,6 +131,7 @@ from .delivery_notifications import (
     notify_np_details_filled,
     notify_request_delivery_details_to_manager,
     notify_delivery_details_filled,
+    find_client_address_by_name,
 )
 from .error_notifier import notify_admins_error
 
@@ -1592,9 +1593,7 @@ async def get_delivery_by_id(id: int = Path(..., description="Числовий I
 
     delivery["items"] = list(grouped_items.values())
 
-    client_address = await ClientAddress.select().where(
-        ClientAddress.client == delivery["client"]
-    ).first().run()
+    client_address = await find_client_address_by_name(delivery.get("client"))
     default_np_data = client_address.get("default_np_data") if client_address else None
 
     return {
@@ -1647,14 +1646,7 @@ async def request_np_details(
 
     await delivery.save().run()
 
-    # Сповіщення менеджеру з WebApp-кнопкою
-    if delivery.created_by:
-        try:
-            await notify_request_np_details_to_manager(delivery, data.comment)
-        except Exception as e:
-            logger.error(f"Помилка надсилання сповіщення менеджеру по НП: {e}")
-
-    # Сповіщення іншим логістам про зміну статусу
+    # Сповіщення іншим логістам про зміну статусу (перед відправкою інтерактивного запиту менеджеру)
     try:
         await notify_delivery_status_change(
             delivery=delivery,
@@ -1664,6 +1656,13 @@ async def request_np_details(
         )
     except Exception as e:
         logger.error(f"Помилка сповіщення логістів про статус 'Потрібні дані НП': {e}")
+
+    # Сповіщення менеджеру з WebApp-кнопкою
+    if delivery.created_by:
+        try:
+            await notify_request_np_details_to_manager(delivery, data.comment)
+        except Exception as e:
+            logger.error(f"Помилка надсилання сповіщення менеджеру по НП: {e}")
 
     return {"status": "success", "message": "Запит успішно надіслано менеджеру"}
 
@@ -1715,20 +1714,38 @@ async def request_delivery_details(
 
     await delivery.save().run()
 
+    # Спочатку очищаємо старі статусні сповіщення та повідомляємо логістів
+    try:
+        await notify_delivery_status_change(
+            delivery=delivery,
+            status="Потрібні дані доставки",
+            actor_name=user_name,
+            actor_id=user_id,
+        )
+    except Exception as e:
+        logger.error(f"Помилка сповіщення логістів про статус 'Потрібні дані доставки': {e}")
+
     telegram_sent = False
+    telegram_error = None
+    manager_tg_id = None
     try:
         manager_tg_id, manager_linked, _ = await resolve_delivery_manager_info(delivery)
         if manager_tg_id and manager_linked:
-            client_address = await ClientAddress.select().where(
-                ClientAddress.client == delivery.client
-            ).first().run()
-            telegram_sent = await notify_request_delivery_details_to_manager(
+            client_address = await find_client_address_by_name(delivery.client)
+            telegram_sent, telegram_error = await notify_request_delivery_details_to_manager(
                 delivery=delivery,
                 manager_tg_id=manager_tg_id,
                 comment=data.comment,
                 client_address=client_address,
             )
+        elif not manager_tg_id:
+            telegram_error = f"Менеджера «{delivery.manager or 'не вказано'}» не знайдено у Telegram"
+            logger.warning(f"⚠️ request_delivery_details #{delivery.id}: {telegram_error}")
+        else:
+            telegram_error = f"Менеджер (tg_id={manager_tg_id}) ще не активований у боті"
+            logger.warning(f"⚠️ request_delivery_details #{delivery.id}: {telegram_error}")
     except Exception as e:
+        telegram_error = str(e)
         logger.error(f"Помилка надсилання запиту даних доставки менеджеру: {e}")
 
     try:
@@ -1745,16 +1762,6 @@ async def request_delivery_details(
     except Exception as e:
         logger.warning(f"Помилка запису системної події запиту даних доставки: {e}")
 
-    try:
-        await notify_delivery_status_change(
-            delivery=delivery,
-            status="Потрібні дані доставки",
-            actor_name=user_name,
-            actor_id=user_id,
-        )
-    except Exception as e:
-        logger.error(f"Помилка сповіщення логістів про статус 'Потрібні дані доставки': {e}")
-
     await manager.broadcast({
         "type": "DELIVERY_UPDATED",
         "payload": {"id": delivery.id, "status": "Потрібні дані доставки"},
@@ -1764,6 +1771,8 @@ async def request_delivery_details(
         "status": "success",
         "message": "Запит успішно надіслано менеджеру",
         "telegram_sent": telegram_sent,
+        "telegram_error": telegram_error,
+        "manager_tg_id": manager_tg_id,
     }
 
 
@@ -2827,7 +2836,8 @@ async def update_delivery(
                     delivery_data.previous_status = None
                     await notify_delivery_details_filled(
                         delivery=delivery_data,
-                        actor_name=data.actor_name
+                        actor_name=data.actor_name,
+                        clear_pending_requests=True,
                     )
                 else:
                     await notify_delivery_status_change(

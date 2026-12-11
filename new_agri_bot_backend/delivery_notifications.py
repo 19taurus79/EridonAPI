@@ -1,12 +1,12 @@
 from aiogram.exceptions import TelegramForbiddenError, TelegramBadRequest
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, WebAppInfo
 from .config import bot, LOGISTICS_TELEGRAM_IDS, ADMINS_ID, SEND_NOTIFICATIONS
-from .tables import DeliveryNotifications, Deliveries
+from .tables import DeliveryNotifications, Deliveries, ClientAddress
 import html
 import logging
 import os
 import re
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 logger = logging.getLogger("agri_bot")
 
@@ -14,15 +14,27 @@ logger = logging.getLogger("agri_bot")
 # Використовуємо set для унікальності, щоб уникнути подвійних повідомлень
 ALL_RECIPIENTS = list(set(LOGISTICS_TELEGRAM_IDS + ADMINS_ID))
 
-async def delete_delivery_notifications(delivery_id: int):
+async def delete_delivery_notifications(
+    delivery_id: int,
+    exclude_event_types: Optional[Sequence[str]] = None,
+):
     logger.info(f"🔍 Спроба видалення повідомлень для доставки ID: {delivery_id}")
     notifications = await DeliveryNotifications.objects().where(
         DeliveryNotifications.delivery_id == delivery_id
     ).run()
-    
-    logger.info(f"🔍 Знайдено повідомлень для видалення: {len(notifications)}")
-    
-    for note in notifications:
+
+    excluded = set(exclude_event_types or [])
+    to_delete = [
+        note
+        for note in notifications
+        if getattr(note, "event_type", None) not in excluded
+    ]
+
+    logger.info(
+        f"🔍 Знайдено повідомлень: {len(notifications)}, до видалення: {len(to_delete)}"
+    )
+
+    for note in to_delete:
         try:
             logger.info(f"🗑 Видалення повідомлення {note.message_id} у чаті {note.telegram_id}")
             await bot.delete_message(chat_id=note.telegram_id, message_id=note.message_id)
@@ -30,10 +42,17 @@ async def delete_delivery_notifications(delivery_id: int):
             logger.warning(f"⚠️ Не вдалося видалити повідомлення {note.message_id} для {note.telegram_id}: {e}")
         except Exception as e:
             logger.error(f"❌ Помилка при видаленні повідомлення: {e}")
-            
-    await DeliveryNotifications.delete().where(
-        DeliveryNotifications.delivery_id == delivery_id
-    ).run()
+
+    if not excluded:
+        await DeliveryNotifications.delete().where(
+            DeliveryNotifications.delivery_id == delivery_id
+        ).run()
+    elif to_delete:
+        delete_ids = [note.id for note in to_delete if getattr(note, "id", None) is not None]
+        if delete_ids:
+            await DeliveryNotifications.delete().where(
+                DeliveryNotifications.id.is_in(delete_ids)
+            ).run()
 
 async def notify_new_delivery(delivery: Deliveries, actor_name: str = None, custom_text: str = None):
     """Сповістити всіх логістів та адмінів про нову доставку"""
@@ -135,8 +154,13 @@ async def notify_delivery_status_change(delivery: Deliveries, status: str, actor
         logger.info("🔇 Сповіщення вимкнено (SEND_NOTIFICATIONS=false). Пропускаємо notify_delivery_status_change.")
         return
     
-    # 1. Видаляємо всі попередні повідомлення по цій доставці
-    await delete_delivery_notifications(delivery.id)
+    # 1. Видаляємо попередні статусні повідомлення (але не активні запити даних менеджеру)
+    exclude_types = (
+        ["request_delivery_details", "request_np_details"]
+        if status in ("Потрібні дані доставки", "Потрібні дані НП")
+        else None
+    )
+    await delete_delivery_notifications(delivery.id, exclude_event_types=exclude_types)
     
     # 2. Формуємо текст
     safe_client = html.escape(delivery.client)
@@ -474,6 +498,24 @@ async def notify_np_details_filled(delivery: Deliveries, actor_name: str = None)
         logger.info("🔇 Сповіщення вимкнено (SEND_NOTIFICATIONS=false). notify_np_details_filled пропущено.")
         return
 
+    try:
+        pending_notes = await DeliveryNotifications.objects().where(
+            (DeliveryNotifications.delivery_id == delivery.id)
+            & (DeliveryNotifications.event_type == "request_np_details")
+        ).run()
+        for note in pending_notes:
+            try:
+                await bot.delete_message(chat_id=note.telegram_id, message_id=note.message_id)
+            except Exception:
+                pass
+        if pending_notes:
+            await DeliveryNotifications.delete().where(
+                (DeliveryNotifications.delivery_id == delivery.id)
+                & (DeliveryNotifications.event_type == "request_np_details")
+            ).run()
+    except Exception as e:
+        logger.warning(f"⚠️ Не вдалося очистити старі запити НП по доставці {delivery.id}: {e}")
+
     safe_client = html.escape(delivery.client or "")
     safe_address = html.escape(delivery.address or "Не вказано")
     safe_contact = html.escape(delivery.contact or "")
@@ -502,6 +544,39 @@ async def notify_np_details_filled(delivery: Deliveries, actor_name: str = None)
             logger.info(f"✅ Сповіщення про заповнення НП надіслано логісту/адміну {admin_id}")
         except Exception as e:
             logger.error(f"❌ Помилка надсилання сповіщення про заповнення НП отримувачу {admin_id}: {e}")
+
+
+async def find_client_address_by_name(client_name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """
+    Знаходить запис ClientAddress за назвою клієнта
+    (точний збіг, ilike, нормалізація пробілів).
+    """
+    raw_name = (client_name or "").strip()
+    if not raw_name:
+        return None
+
+    record = await ClientAddress.select().where(ClientAddress.client == raw_name).first().run()
+    if record:
+        return record
+
+    record = await ClientAddress.select().where(ClientAddress.client.ilike(raw_name)).first().run()
+    if record:
+        return record
+
+    norm_name = " ".join(raw_name.split())
+    if norm_name != raw_name:
+        record = await ClientAddress.select().where(ClientAddress.client.ilike(norm_name)).first().run()
+        if record:
+            return record
+
+    all_rows = await ClientAddress.select().run()
+    norm_lower = norm_name.lower()
+    for row in all_rows:
+        row_norm = " ".join(str(row.get("client") or "").split()).lower()
+        if row_norm == norm_lower:
+            return row
+
+    return None
 
 
 def compose_client_address_text(client_address: Optional[Dict[str, Any]]) -> str:
@@ -581,20 +656,21 @@ async def notify_request_delivery_details_to_manager(
     manager_tg_id: int,
     comment: Optional[str] = None,
     client_address: Optional[Dict[str, Any]] = None,
-) -> bool:
+) -> Tuple[bool, Optional[str]]:
     """
     Надсилає менеджеру запит на уточнення/підтвердження адреси та контакту
     для переведення заявки із самовивозу на звичайну доставку.
     Якщо у базі вже є валідні адреса, координати, контакт і телефон — додає кнопку
     швидкого підтвердження в 1 клік, а також кнопку Mini App для редагування.
+    Повертає (успішність, текст помилки якщо не надіслано).
     """
     if not SEND_NOTIFICATIONS:
         logger.info("🔇 Сповіщення вимкнено (SEND_NOTIFICATIONS=false). notify_request_delivery_details_to_manager пропущено.")
-        return False
+        return False, "Сповіщення вимкнено в конфігурації сервера (SEND_NOTIFICATIONS=false)"
 
     if not manager_tg_id:
         logger.warning(f"⚠️ Немає telegram_id менеджера для доставки {delivery.id}.")
-        return False
+        return False, "Не знайдено Telegram ID менеджера"
 
     base_url = (
         os.getenv("WEBAPP_URL") or "https://telegram-mini-app-six-inky.vercel.app"
@@ -674,19 +750,42 @@ async def notify_request_delivery_details_to_manager(
         logger.info(
             f"✅ Запит даних доставки №{delivery.id} надіслано менеджеру {manager_tg_id}."
         )
-        return True
+        return True, None
     except Exception as e:
         logger.error(
             f"❌ Помилка надсилання запиту даних доставки №{delivery.id} менеджеру {manager_tg_id}: {e}"
         )
-        return False
+        return False, str(e)
 
 
-async def notify_delivery_details_filled(delivery: Deliveries, actor_name: Optional[str] = None):
+async def notify_delivery_details_filled(
+    delivery: Deliveries,
+    actor_name: Optional[str] = None,
+    clear_pending_requests: bool = False,
+):
     """Сповістити всіх логістів та адмінів, що менеджер підтвердив/заповнив адресу та контакт доставки."""
     if not SEND_NOTIFICATIONS:
         logger.info("🔇 Сповіщення вимкнено (SEND_NOTIFICATIONS=false). notify_delivery_details_filled пропущено.")
         return
+
+    if clear_pending_requests:
+        try:
+            pending_notes = await DeliveryNotifications.objects().where(
+                (DeliveryNotifications.delivery_id == delivery.id)
+                & (DeliveryNotifications.event_type == "request_delivery_details")
+            ).run()
+            for note in pending_notes:
+                try:
+                    await bot.delete_message(chat_id=note.telegram_id, message_id=note.message_id)
+                except Exception:
+                    pass
+            if pending_notes:
+                await DeliveryNotifications.delete().where(
+                    (DeliveryNotifications.delivery_id == delivery.id)
+                    & (DeliveryNotifications.event_type == "request_delivery_details")
+                ).run()
+        except Exception as e:
+            logger.warning(f"⚠️ Не вдалося очистити старі запити по доставці {delivery.id}: {e}")
 
     safe_client = html.escape(delivery.client or "")
     safe_address = html.escape(delivery.address or "Не вказано")

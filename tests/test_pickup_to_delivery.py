@@ -75,7 +75,7 @@ async def test_notify_request_delivery_details_with_valid_db_adds_quick_confirm_
             return_value=fake_note,
         ),
     ):
-        sent = await delivery_notifications.notify_request_delivery_details_to_manager(
+        sent, err = await delivery_notifications.notify_request_delivery_details_to_manager(
             delivery=delivery,
             manager_tg_id=555111,
             comment="Уточніть адресу",
@@ -83,6 +83,7 @@ async def test_notify_request_delivery_details_with_valid_db_adds_quick_confirm_
         )
 
     assert sent is True
+    assert err is None
     mock_send.assert_awaited_once()
     kwargs = mock_send.await_args.kwargs
     keyboard = kwargs["reply_markup"]
@@ -129,7 +130,7 @@ async def test_notify_request_delivery_details_without_coords_shows_only_miniapp
             return_value=fake_note,
         ),
     ):
-        sent = await delivery_notifications.notify_request_delivery_details_to_manager(
+        sent, err = await delivery_notifications.notify_request_delivery_details_to_manager(
             delivery=delivery,
             manager_tg_id=555222,
             comment=None,
@@ -137,6 +138,7 @@ async def test_notify_request_delivery_details_without_coords_shows_only_miniapp
         )
 
     assert sent is True
+    assert err is None
     kwargs = mock_send.await_args.kwargs
     keyboard = kwargs["reply_markup"]
     assert len(keyboard.inline_keyboard) == 1
@@ -241,3 +243,97 @@ async def test_confirm_delivery_db_callback_updates_delivery_and_restores_status
     mock_ws.assert_awaited_once()
     callback.message.edit_text.assert_awaited_once()
     callback.answer.assert_awaited_once_with("✅ Дані доставки підтверджено!")
+
+
+@pytest.mark.asyncio
+async def test_find_client_address_by_name_handles_whitespace_and_case():
+    expected = {"id": 44, "client": "Шальопа В.О. ФОП Харків"}
+
+    miss_q = MagicMock()
+    miss_q.where.return_value = miss_q
+    miss_q.first.return_value = miss_q
+    miss_q.run = AsyncMock(return_value=None)
+
+    all_q = MagicMock()
+    all_q.run = AsyncMock(return_value=[{"id": 1, "client": "Інший"}, expected])
+
+    fake_col = MagicMock()
+    with (
+        patch.object(
+            delivery_notifications.ClientAddress,
+            "client",
+            fake_col,
+        ),
+        patch.object(
+            delivery_notifications.ClientAddress,
+            "select",
+            side_effect=[miss_q, miss_q, miss_q, all_q],
+        ),
+    ):
+        found = await delivery_notifications.find_client_address_by_name(
+            "  шальопа  в.о.  фоп  харків "
+        )
+
+    assert found == expected
+
+
+@pytest.mark.asyncio
+async def test_notify_delivery_status_change_preserves_pending_request_notifications():
+    delivery = SimpleNamespace(
+        id=77,
+        client="ТОВ Тест",
+        delivery_date="2026-12-15",
+        ttn=None,
+    )
+    old_status_note = SimpleNamespace(
+        id=1,
+        delivery_id=77,
+        telegram_id=1001,
+        message_id=501,
+        event_type="status_change",
+    )
+    active_manager_prompt = SimpleNamespace(
+        id=2,
+        delivery_id=77,
+        telegram_id=555111,
+        message_id=502,
+        event_type="request_delivery_details",
+    )
+
+    select_q = MagicMock()
+    select_q.where.return_value = select_q
+    select_q.run = AsyncMock(return_value=[old_status_note, active_manager_prompt])
+
+    del_q = MagicMock()
+    del_q.where.return_value = del_q
+    del_q.run = AsyncMock(return_value=None)
+
+    fake_col = MagicMock()
+    with (
+        patch.object(delivery_notifications, "SEND_NOTIFICATIONS", True),
+        patch.object(delivery_notifications, "ALL_RECIPIENTS", []),
+        patch.object(delivery_notifications.DeliveryNotifications, "id", fake_col),
+        patch.object(
+            delivery_notifications.DeliveryNotifications,
+            "objects",
+            return_value=select_q,
+        ),
+        patch.object(
+            delivery_notifications.DeliveryNotifications,
+            "delete",
+            return_value=del_q,
+        ),
+        patch.object(
+            delivery_notifications.bot,
+            "delete_message",
+            new=AsyncMock(),
+        ) as mock_delete_msg,
+    ):
+        await delivery_notifications.notify_delivery_status_change(
+            delivery=delivery,
+            status="Потрібні дані доставки",
+            actor_name="Логіст",
+            actor_id=1001,
+        )
+
+    mock_delete_msg.assert_awaited_once_with(chat_id=1001, message_id=501)
