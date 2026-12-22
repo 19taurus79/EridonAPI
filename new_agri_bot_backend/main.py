@@ -91,7 +91,7 @@ from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from fastapi.middleware.cors import CORSMiddleware
 from datetime import datetime, timezone, timedelta
-from piccolo_admin.endpoints import create_admin
+from piccolo_admin.endpoints import create_admin, TableConfig, OrderBy
 
 from pydantic import BaseModel, Field, validator
 
@@ -182,8 +182,49 @@ if "localhost" not in admin_allowed_hosts: admin_allowed_hosts.append("localhost
 if "127.0.0.1" not in admin_allowed_hosts: admin_allowed_hosts.append("127.0.0.1")
 
 admin_router = create_admin(
-    [Remains, ValidWarehouseAdmin, Users, Accountants, ManagerAccountantGuide],
-    allowed_hosts=admin_allowed_hosts
+    [
+        Remains,
+        ValidWarehouseAdmin,
+        TableConfig(
+            table_class=Users,
+            menu_group="Користувачі",
+            visible_columns=[
+                Users.telegram_id,
+                Users.full_name_for_orders,
+                Users.username,
+                Users.first_name,
+                Users.last_name,
+                Users.is_allowed,
+                Users.is_guest,
+                Users.is_admin,
+                Users.last_activity_date,
+                Users.registration_date,
+            ],
+            visible_filters=[
+                Users.is_allowed,
+                Users.is_guest,
+                Users.is_admin,
+                Users.full_name_for_orders,
+                Users.username,
+                Users.first_name,
+                Users.last_name,
+                Users.telegram_id,
+            ],
+            link_column=Users.telegram_id,
+            order_by=[OrderBy(column=Users.last_activity_date, ascending=False)],
+        ),
+        TableConfig(
+            table_class=Accountants,
+            menu_group="Користувачі",
+        ),
+        TableConfig(
+            table_class=ManagerAccountantGuide,
+            menu_group="Користувачі",
+        ),
+    ],
+    allowed_hosts=admin_allowed_hosts,
+    page_size=50,
+    site_name="Eridon Admin",
 )
 
 from .models import SendToAccountantRequest
