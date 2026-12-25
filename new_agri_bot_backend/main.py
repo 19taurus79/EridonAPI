@@ -227,7 +227,6 @@ admin_router = create_admin(
         ),
         TableConfig(
             table_class=SchedulerJobConfig,
-            name="Розклад завдань",
             menu_group="Планувальник",
             visible_columns=[
                 SchedulerJobConfig.name,
@@ -254,7 +253,6 @@ admin_router = create_admin(
         ),
         TableConfig(
             table_class=UserNotificationPreference,
-            name="Підписки користувачів",
             menu_group="Планувальник",
             visible_columns=[
                 UserNotificationPreference.telegram_id,
@@ -272,13 +270,11 @@ admin_router = create_admin(
         ),
         TableConfig(
             table_class=DeliveryReminders,
-            name="Нагадування НП",
             menu_group="Планувальник",
             order_by=[OrderBy(column=DeliveryReminders.remind_at, ascending=False)],
         ),
         TableConfig(
             table_class=ScheduledDeletions,
-            name="Черга видалення",
             menu_group="Планувальник",
             order_by=[OrderBy(column=ScheduledDeletions.delete_at, ascending=False)],
         ),
