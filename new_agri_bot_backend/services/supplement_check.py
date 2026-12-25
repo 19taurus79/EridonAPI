@@ -7,8 +7,9 @@ from ..config import bot, logger, ADMINS_ID, SEND_NOTIFICATIONS
 from ..tables import Submissions, Users
 from .send_telegram_notification import send_notification
 from .ordered_moved_notifications import split_message_into_chunks
+from .notification_preferences import is_user_notification_enabled, build_opt_out_keyboard
 
-async def check_supplements_and_notify():
+async def check_supplements_and_notify(admins_override=None):
     """
     Проверяет все дополнения на статусы и отправляет отчет менеджерам.
     Условия:
@@ -92,12 +93,17 @@ async def check_supplements_and_notify():
             user = await Users.select(Users.telegram_id).where(Users.full_name_for_orders == manager_name).first().run()
             
             if user and user['telegram_id']:
-                chunks = await split_message_into_chunks(full_msg)
-                for chunk in chunks:
-                    try:
-                        await send_notification(bot=bot, chat_ids=[user['telegram_id']], text=chunk, parse_mode="HTML")
-                    except Exception as e:
-                        logger.error(f"❌ Помилка відправки менеджеру {manager_name} ({user['telegram_id']}): {e}")
+                if await is_user_notification_enabled(user['telegram_id'], "supplements_check"):
+                    chunks = await split_message_into_chunks(full_msg)
+                    opt_out_kb = build_opt_out_keyboard("supplements_check")
+                    for idx, chunk in enumerate(chunks):
+                        try:
+                            kb = opt_out_kb if idx == len(chunks) - 1 else None
+                            await send_notification(bot=bot, chat_ids=[user['telegram_id']], text=chunk, parse_mode="HTML", reply_markup=kb)
+                        except Exception as e:
+                            logger.error(f"❌ Помилка відправки менеджеру {manager_name} ({user['telegram_id']}): {e}")
+                else:
+                    logger.info(f"🔇 Користувач {user['telegram_id']} вимкнув сповіщення supplements_check.")
             else:
                 logger.warning(f"⚠️ Менеджер {manager_name} не знайдений у базі Users або не має telegram_id.")
 
@@ -107,7 +113,8 @@ async def check_supplements_and_notify():
             admin_report_parts.append("\n" + "="*30 + "\n")
 
         # Відправляємо зведений звіт адмінам
-        if ADMINS_ID:
+        target_admins = admins_override if admins_override is not None else ADMINS_ID
+        if target_admins:
             delete_kb = InlineKeyboardMarkup(inline_keyboard=[
                 [InlineKeyboardButton(text="🗑 Видалити", callback_data="delete_msg")]
             ])
@@ -117,7 +124,7 @@ async def check_supplements_and_notify():
                 try:
                     await send_notification(
                         bot=bot, 
-                        chat_ids=ADMINS_ID, 
+                        chat_ids=target_admins, 
                         text=chunk, 
                         parse_mode="HTML",
                         reply_markup=delete_kb

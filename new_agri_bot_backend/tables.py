@@ -521,3 +521,49 @@ class TelegramReplySession(Table):
     expires_at = Timestamptz(required=True)
     updated_at = Timestamptz(default=TimestamptzNow())
 
+
+class SchedulerJobConfig(Table):
+    """Гнучка конфігурація завдань планувальника сповіщень (редагується в Piccolo Admin)."""
+
+    id = UUID(primary_key=True)
+    job_key = Varchar(length=100, unique=True, required=True, index=True)
+    name = Varchar(length=255, required=True)
+    description = Text(default="", null=True)
+    is_enabled = Boolean(default=True)
+    trigger_type = Varchar(length=20, default="cron", required=True)
+    days_of_week = Varchar(length=50, default="mon-fri", null=True)
+    hour = Varchar(length=50, default="", null=True)
+    minute = Varchar(length=50, default="0", null=True)
+    interval_minutes = Integer(null=True)
+    recipients_mode = Varchar(length=30, default="default", null=True)
+    custom_recipient_ids = JSONB(default=[], null=True)
+    extra_params = JSONB(default={}, null=True)
+    paused_until = Timestamptz(null=True)
+    updated_at = Timestamptz(default=TimestamptzNow())
+
+    class Meta:
+        tablename = "scheduler_job_config"
+
+    @classmethod
+    def get_readable(cls):
+        return Readable(template="%s", columns=[cls.name])
+
+
+class UserNotificationPreference(Table):
+    """Персональні налаштування сповіщень користувача (відключення окремих типів)."""
+
+    id = UUID(primary_key=True)
+    telegram_id = BigInt(index=True, required=True)
+    notification_type = Varchar(length=60, index=True, required=True)
+    is_enabled = Boolean(default=True)
+    muted_until = Timestamptz(null=True)
+    updated_at = Timestamptz(default=TimestamptzNow())
+
+    class Meta:
+        tablename = "user_notification_preference"
+
+    @classmethod
+    def get_readable(cls):
+        return Readable(template="%s (%s)", columns=[cls.telegram_id, cls.notification_type])
+
+

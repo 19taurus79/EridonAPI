@@ -68,6 +68,9 @@ from .tables import (
     DetailsForOrders,
     Accountants,
     ManagerAccountantGuide,
+    SchedulerJobConfig,
+    UserNotificationPreference,
+    DeliveryReminders,
 )
 from aiogram.types import FSInputFile
 from fastapi import (
@@ -116,6 +119,7 @@ from .delivery_chat import (
     resolve_delivery_manager_info,
 )
 from .notification import router as notification_router
+from .services.notification_preferences import router as notification_preferences_router
 from .nova_poshta import router as nova_poshta_router, call_np_api
 from .warehouse_directory_api import router as warehouse_directory_router
 from .bot_handlers import setup_bot_handlers
@@ -220,6 +224,63 @@ admin_router = create_admin(
         TableConfig(
             table_class=ManagerAccountantGuide,
             menu_group="Користувачі",
+        ),
+        TableConfig(
+            table_class=SchedulerJobConfig,
+            name="Розклад завдань",
+            menu_group="Планувальник",
+            visible_columns=[
+                SchedulerJobConfig.name,
+                SchedulerJobConfig.job_key,
+                SchedulerJobConfig.is_enabled,
+                SchedulerJobConfig.paused_until,
+                SchedulerJobConfig.trigger_type,
+                SchedulerJobConfig.days_of_week,
+                SchedulerJobConfig.hour,
+                SchedulerJobConfig.minute,
+                SchedulerJobConfig.interval_minutes,
+                SchedulerJobConfig.recipients_mode,
+                SchedulerJobConfig.updated_at,
+            ],
+            visible_filters=[
+                SchedulerJobConfig.is_enabled,
+                SchedulerJobConfig.paused_until,
+                SchedulerJobConfig.trigger_type,
+                SchedulerJobConfig.recipients_mode,
+                SchedulerJobConfig.job_key,
+                SchedulerJobConfig.name,
+            ],
+            order_by=[OrderBy(column=SchedulerJobConfig.job_key, ascending=True)],
+        ),
+        TableConfig(
+            table_class=UserNotificationPreference,
+            name="Підписки користувачів",
+            menu_group="Планувальник",
+            visible_columns=[
+                UserNotificationPreference.telegram_id,
+                UserNotificationPreference.notification_type,
+                UserNotificationPreference.is_enabled,
+                UserNotificationPreference.muted_until,
+                UserNotificationPreference.updated_at,
+            ],
+            visible_filters=[
+                UserNotificationPreference.telegram_id,
+                UserNotificationPreference.notification_type,
+                UserNotificationPreference.is_enabled,
+            ],
+            order_by=[OrderBy(column=UserNotificationPreference.updated_at, ascending=False)],
+        ),
+        TableConfig(
+            table_class=DeliveryReminders,
+            name="Нагадування НП",
+            menu_group="Планувальник",
+            order_by=[OrderBy(column=DeliveryReminders.remind_at, ascending=False)],
+        ),
+        TableConfig(
+            table_class=ScheduledDeletions,
+            name="Черга видалення",
+            menu_group="Планувальник",
+            order_by=[OrderBy(column=ScheduledDeletions.delete_at, ascending=False)],
         ),
     ],
     allowed_hosts=admin_allowed_hosts,
@@ -359,7 +420,7 @@ async def lifespan(app: FastAPI):
         logger.warning(f"Failed to ensure Deliveries.previous_status column: {e}")
 
     # Ініціалізація планувальника повідомлень
-    setup_scheduler()
+    await setup_scheduler()
     # Безпечне керування життєвим циклом Telegram Webhook
     webhook_was_registered = False
     if should_manage_telegram_webhook():
@@ -563,6 +624,7 @@ app.include_router(bi_pandas_router)
 app.include_router(chat_router)
 app.include_router(delivery_chat_router)
 app.include_router(notification_router)
+app.include_router(notification_preferences_router)
 app.include_router(nova_poshta_router)
 app.include_router(warehouse_directory_router)
 app.mount("/admin", admin_router)

@@ -217,7 +217,10 @@ async def notify_delivery_date_change(delivery: Deliveries, new_date, actor_name
         event_type="date_change"
     )
 
-async def check_unresolved_deliveries_and_notify(target_day: str):
+async def check_unresolved_deliveries_and_notify(
+    target_day: str,
+    recipients_override=None,
+):
     """
     Перевіряє заявки зі статусом 'Створено' на сьогодні або завтра
     та надсилає сповіщення менеджеру та адміністраторам/логістам.
@@ -284,16 +287,30 @@ async def check_unresolved_deliveries_and_notify(target_day: str):
             f"Будь ласка, перевірте заявку та візьміть її в роботу або зв'яжіться з менеджером."
         )
 
-        # Відправляємо менеджеру
+        # Відправляємо менеджеру (з перевіркою персональних налаштувань та кнопкою відключення)
+        from .services.notification_preferences import (
+            is_user_notification_enabled,
+            build_opt_out_keyboard,
+        )
         if delivery.created_by:
-            try:
-                await bot.send_message(chat_id=delivery.created_by, text=manager_text, parse_mode="HTML")
-                logger.info(f"✅ Надіслано сповіщення менеджеру {delivery.created_by} для доставки {delivery.id}")
-            except Exception as e:
-                logger.error(f"❌ Помилка надсилання сповіщення менеджеру {delivery.created_by} для доставки {delivery.id}: {e}")
+            if await is_user_notification_enabled(delivery.created_by, "unresolved_deliveries"):
+                try:
+                    opt_out_kb = build_opt_out_keyboard("unresolved_deliveries")
+                    await bot.send_message(
+                        chat_id=delivery.created_by,
+                        text=manager_text,
+                        parse_mode="HTML",
+                        reply_markup=opt_out_kb,
+                    )
+                    logger.info(f"✅ Надіслано сповіщення менеджеру {delivery.created_by} для доставки {delivery.id}")
+                except Exception as e:
+                    logger.error(f"❌ Помилка надсилання сповіщення менеджеру {delivery.created_by} для доставки {delivery.id}: {e}")
+            else:
+                logger.info(f"🔇 Користувач {delivery.created_by} вимкнув сповіщення unresolved_deliveries.")
 
         # Відправляємо логістам та адмінам (виключаємо менеджера, якщо він є серед них, щоб не дублювати)
-        admins_to_notify = [adm_id for adm_id in ALL_RECIPIENTS if adm_id != delivery.created_by]
+        base_recipients = recipients_override if recipients_override is not None else ALL_RECIPIENTS
+        admins_to_notify = [adm_id for adm_id in base_recipients if adm_id != delivery.created_by]
         for admin_id in admins_to_notify:
             try:
                 await bot.send_message(chat_id=admin_id, text=admin_text, parse_mode="HTML")
@@ -301,9 +318,9 @@ async def check_unresolved_deliveries_and_notify(target_day: str):
             except Exception as e:
                 logger.error(f"❌ Помилка надсилання сповіщення адміну/логісту {admin_id} для доставки {delivery.id}: {e}")
 
-def get_working_minutes_elapsed(start_dt, end_dt, tz) -> float:
+def get_working_minutes_elapsed(start_dt, end_dt, tz, work_start_hour: int = 9, work_end_hour: int = 18) -> float:
     """
-    Рахує кількість робочих хвилин (Пн-Пт, з 09:00 до 18:00 за київським часом)
+    Рахує кількість робочих хвилин (Пн-Пт, з work_start_hour:00 до work_end_hour:00 за київським часом)
     між start_dt та end_dt. Обидві дати мають бути aware (в таймзоні tz).
     """
     if start_dt >= end_dt:
@@ -317,8 +334,8 @@ def get_working_minutes_elapsed(start_dt, end_dt, tz) -> float:
 
     while current_date <= end_date:
         if current_date.weekday() < 5:  # Пн-Пт
-            work_start = tz.localize(dt_mod.datetime.combine(current_date, dt_mod.time(9, 0, 0)))
-            work_end = tz.localize(dt_mod.datetime.combine(current_date, dt_mod.time(18, 0, 0)))
+            work_start = tz.localize(dt_mod.datetime.combine(current_date, dt_mod.time(work_start_hour, 0, 0)))
+            work_end = tz.localize(dt_mod.datetime.combine(current_date, dt_mod.time(work_end_hour, 0, 0)))
 
             overlap_start = max(start_dt, work_start)
             overlap_end = min(end_dt, work_end)
@@ -330,7 +347,12 @@ def get_working_minutes_elapsed(start_dt, end_dt, tz) -> float:
 
     return total_seconds / 60.0
 
-async def check_urgent_pickups_and_notify():
+async def check_urgent_pickups_and_notify(
+    threshold_minutes: float = 30.0,
+    work_start_hour: int = 9,
+    work_end_hour: int = 18,
+    recipients_override=None,
+):
     """
     Перевіряє термінові заявки зі статусом 'Самовивіз' на сьогодні,
     які не були взяті в роботу протягом 30 робочих хвилин (з 09:00 до 18:00 по буднях).
@@ -369,9 +391,15 @@ async def check_urgent_pickups_and_notify():
         created_at_kiev = created_at_utc.astimezone(KIEV_TZ)
 
         # Рахуємо робочі хвилини
-        working_minutes = get_working_minutes_elapsed(created_at_kiev, now_kiev, KIEV_TZ)
+        working_minutes = get_working_minutes_elapsed(
+            created_at_kiev,
+            now_kiev,
+            KIEV_TZ,
+            work_start_hour=work_start_hour,
+            work_end_hour=work_end_hour,
+        )
 
-        if working_minutes < 30.0:
+        if working_minutes < threshold_minutes:
             continue
 
         # Перевіряємо, чи вже надсилалося сповіщення про перевищення 30 хвилин
@@ -410,23 +438,37 @@ async def check_urgent_pickups_and_notify():
             f"Заявка була створена більше 30 робочих хвилин тому. Будь ласка, обробіть її або зв'яжіться з менеджером."
         )
 
-        # Відправляємо менеджеру та зберігаємо в БД
+        # Відправляємо менеджеру та зберігаємо в БД (з перевіркою персональних налаштувань)
+        from .services.notification_preferences import (
+            is_user_notification_enabled,
+            build_opt_out_keyboard,
+        )
         if delivery.created_by:
-            try:
-                msg = await bot.send_message(chat_id=delivery.created_by, text=manager_text, parse_mode="HTML")
-                new_note = DeliveryNotifications(
-                    delivery_id=delivery.id,
-                    telegram_id=delivery.created_by,
-                    message_id=msg.message_id,
-                    event_type="pickup_warning"
-                )
-                await new_note.save().run()
-                logger.info(f"✅ Надіслано та збережено сповіщення про самовивіз менеджеру {delivery.created_by}")
-            except Exception as e:
-                logger.error(f"❌ Помилка надсилання сповіщення про самовивіз менеджеру {delivery.created_by}: {e}")
+            if await is_user_notification_enabled(delivery.created_by, "urgent_pickups"):
+                try:
+                    opt_out_kb = build_opt_out_keyboard("urgent_pickups")
+                    msg = await bot.send_message(
+                        chat_id=delivery.created_by,
+                        text=manager_text,
+                        parse_mode="HTML",
+                        reply_markup=opt_out_kb,
+                    )
+                    new_note = DeliveryNotifications(
+                        delivery_id=delivery.id,
+                        telegram_id=delivery.created_by,
+                        message_id=msg.message_id,
+                        event_type="pickup_warning"
+                    )
+                    await new_note.save().run()
+                    logger.info(f"✅ Надіслано та збережено сповіщення про самовивіз менеджеру {delivery.created_by}")
+                except Exception as e:
+                    logger.error(f"❌ Помилка надсилання сповіщення про самовивіз менеджеру {delivery.created_by}: {e}")
+            else:
+                logger.info(f"🔇 Користувач {delivery.created_by} вимкнув сповіщення urgent_pickups.")
 
         # Відправляємо адмінам та логістам та зберігаємо в БД (виключаючи менеджера)
-        admins_to_notify = [adm_id for adm_id in ALL_RECIPIENTS if adm_id != delivery.created_by]
+        base_recipients = recipients_override if recipients_override is not None else ALL_RECIPIENTS
+        admins_to_notify = [adm_id for adm_id in base_recipients if adm_id != delivery.created_by]
         for admin_id in admins_to_notify:
             try:
                 msg = await bot.send_message(chat_id=admin_id, text=admin_text, parse_mode="HTML")

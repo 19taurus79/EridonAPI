@@ -75,13 +75,16 @@ async def get_accountant_telegram_id_for_delivery(delivery: Deliveries) -> Optio
     return None
 
 
-async def check_np_deliveries_status():
+async def check_np_deliveries_status(
+    logistics_override: Optional[List[int]] = None,
+    lookback_days: int = 30,
+):
     """
     Планова перевірка вручення посилок Нової Пошти за номерами ТТН.
     Запускається за розкладом.
-    Знаходить усі доставки за останні 30 днів, де ttn непорожній, а is_received == False.
+    Знаходить усі доставки за останні lookback_days днів, де ttn непорожній, а is_received == False.
     При статусі 'Отримано' фіксує отримання в БД та сповіщає:
-    - Логістів (LOGISTICS_TELEGRAM_IDS)
+    - Логістів (LOGISTICS_TELEGRAM_IDS або logistics_override)
     - Менеджера (created_by)
     - Бухгалтера (закріпленого або дефолтного)
     """
@@ -92,8 +95,8 @@ async def check_np_deliveries_status():
     logger.info("🔍 Початок перевірки статусів ТТН Нової Пошти...")
 
     try:
-        min_date = datetime.now().date() - timedelta(days=30)
-        min_dt = datetime.now() - timedelta(days=30)
+        min_date = datetime.now().date() - timedelta(days=lookback_days)
+        min_dt = datetime.now() - timedelta(days=lookback_days)
         # Вибираємо доставки з ТТН за останні 30 днів, які ще не відмічені як отримані
         deliveries = await Deliveries.objects().where(
             (Deliveries.ttn.is_not_null()) &
@@ -198,10 +201,20 @@ async def check_np_deliveries_status():
                     continue
 
                 # Формуємо та надсилаємо сповіщення
-                await send_delivery_received_notification(delivery, track_item, rec_dt)
+                await send_delivery_received_notification(
+                    delivery,
+                    track_item,
+                    rec_dt,
+                    logistics_override=logistics_override,
+                )
 
 
-async def send_delivery_received_notification(delivery: Deliveries, track_item: dict, received_dt: datetime):
+async def send_delivery_received_notification(
+    delivery: Deliveries,
+    track_item: dict,
+    received_dt: datetime,
+    logistics_override: Optional[List[int]] = None,
+):
     """
     Надсилає сповіщення про вручення посилки менеджеру, бухгалтеру та логістам.
     """
@@ -241,16 +254,22 @@ async def send_delivery_received_notification(delivery: Deliveries, track_item: 
     )
 
     # Збираємо всіх отримувачів (без дублів)
-    recipients: Set[int] = set()
+    from .notification_preferences import (
+        is_user_notification_enabled,
+        build_opt_out_keyboard,
+    )
 
-    # 1. Логісти
-    for log_id in LOGISTICS_TELEGRAM_IDS:
-        if log_id:
-            recipients.add(int(log_id))
+    logistics_list = logistics_override if logistics_override is not None else LOGISTICS_TELEGRAM_IDS
+    logistics_set: Set[int] = {int(lid) for lid in logistics_list if lid}
+    recipients: Set[int] = set(logistics_set)
 
-    # 2. Менеджер (автор заявки)
-    if delivery.created_by:
-        recipients.add(int(delivery.created_by))
+    # 2. Менеджер (автор заявки) — з урахуванням персональних налаштувань
+    manager_id_int: Optional[int] = int(delivery.created_by) if delivery.created_by else None
+    if manager_id_int:
+        if await is_user_notification_enabled(manager_id_int, "np_delivery_received"):
+            recipients.add(manager_id_int)
+        elif manager_id_int not in logistics_set:
+            logger.info(f"🔇 Користувач {manager_id_int} вимкнув сповіщення np_delivery_received.")
 
     # 3. Закріплений або дефолтний бухгалтер
     accountant_tg_id = await get_accountant_telegram_id_for_delivery(delivery)
@@ -259,12 +278,15 @@ async def send_delivery_received_notification(delivery: Deliveries, track_item: 
 
     logger.info(f"📤 Відправка сповіщення про вручення ТТН {safe_ttn} отримувачам: {recipients}")
 
+    opt_out_kb = build_opt_out_keyboard("np_delivery_received")
     for r_id in recipients:
         try:
+            kb = opt_out_kb if (manager_id_int and r_id == manager_id_int and r_id not in logistics_set) else None
             await bot.send_message(
                 chat_id=r_id,
                 text=message_text,
-                parse_mode="HTML"
+                parse_mode="HTML",
+                reply_markup=kb,
             )
         except (TelegramForbiddenError, TelegramBadRequest) as e:
             logger.warning(f"⚠️ Помилка надсилання сповіщення про отримання ТТН користувачу {r_id}: {e}")

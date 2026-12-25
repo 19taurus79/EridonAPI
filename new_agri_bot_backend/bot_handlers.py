@@ -652,4 +652,138 @@ def setup_bot_handlers(dp: Dispatcher):
             logger.error(f"❌ Помилка в handle_confirm_delivery_db для #{delivery_id}: {e}")
             await callback.answer("❌ Помилка підтвердження", show_alert=True)
 
+    @dp.callback_query(F.data.startswith("notif_optout:"))
+    async def handle_notification_opt_out(callback: CallbackQuery):
+        """Показує меню вибору терміну вимкнення сповіщень."""
+        from .services.notification_preferences import (
+            NOTIFICATION_TYPES,
+            get_notification_type_label,
+            build_mute_duration_keyboard,
+        )
+
+        notif_type = callback.data.split(":", 1)[1].strip()
+        if notif_type not in NOTIFICATION_TYPES:
+            await callback.answer("❌ Невідомий тип сповіщень", show_alert=True)
+            return
+
+        label = get_notification_type_label(notif_type)
+        try:
+            await callback.message.edit_reply_markup(
+                reply_markup=build_mute_duration_keyboard(notif_type)
+            )
+            await callback.answer(f"На скільки вимкнути «{label}»?")
+        except Exception as e:
+            logger.error(f"❌ Помилка показу меню паузи {notif_type}: {e}")
+            await callback.answer("❌ Помилка", show_alert=True)
+
+    @dp.callback_query(F.data.startswith("notif_mute:"))
+    async def handle_notification_mute_duration(callback: CallbackQuery):
+        """Застосовує обраний термін паузи сповіщень або скасовує дію."""
+        import pytz
+        from .services.notification_preferences import (
+            NOTIFICATION_TYPES,
+            MUTE_DURATIONS,
+            get_notification_type_label,
+            set_user_notification_preference,
+            build_opt_out_keyboard,
+        )
+
+        parts = callback.data.split(":", 2)
+        if len(parts) != 3:
+            await callback.answer("❌ Невірний формат команди", show_alert=True)
+            return
+
+        notif_type = parts[1].strip()
+        duration_key = parts[2].strip()
+
+        if notif_type not in NOTIFICATION_TYPES:
+            await callback.answer("❌ Невідомий тип сповіщень", show_alert=True)
+            return
+
+        if duration_key == "cancel":
+            try:
+                await callback.message.edit_reply_markup(
+                    reply_markup=build_opt_out_keyboard(notif_type)
+                )
+            except Exception:
+                pass
+            await callback.answer("Скасовано")
+            return
+
+        duration_meta = MUTE_DURATIONS.get(duration_key)
+        if not duration_meta:
+            await callback.answer("❌ Невідомий період", show_alert=True)
+            return
+
+        tg_id = callback.from_user.id
+        label = get_notification_type_label(notif_type)
+        delta = duration_meta["delta"]
+        muted_until = (datetime.now(timezone.utc) + delta) if delta else None
+
+        try:
+            await set_user_notification_preference(
+                tg_id,
+                notif_type,
+                is_enabled=False,
+                muted_until=muted_until,
+            )
+            opt_in_kb = InlineKeyboardMarkup(inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔔 Увімкнути назад",
+                        callback_data=f"notif_optin:{notif_type}",
+                    )
+                ]
+            ])
+            try:
+                await callback.message.edit_reply_markup(reply_markup=opt_in_kb)
+            except Exception:
+                pass
+
+            if muted_until:
+                kiev_tz = pytz.timezone("Europe/Kyiv")
+                until_str = muted_until.astimezone(kiev_tz).strftime("%d.%m.%Y %H:%M")
+                alert_text = f"🔕 «{label}» на паузі до {until_str}. Увімкнути раніше можна тут або на головній сторінці."
+            else:
+                alert_text = f"🔕 «{label}» вимкнено назавжди. Увімкнути можна тут або на головній сторінці."
+
+            await callback.answer(alert_text, show_alert=True)
+        except Exception as e:
+            logger.error(f"❌ Помилка паузи сповіщення {notif_type} для {tg_id}: {e}")
+            await callback.answer("❌ Помилка збереження налаштувань", show_alert=True)
+
+    @dp.callback_query(F.data.startswith("notif_optin:"))
+    async def handle_notification_opt_in(callback: CallbackQuery):
+        """Знову вмикає обраний тип сповіщень персонально для користувача."""
+        from .services.notification_preferences import (
+            NOTIFICATION_TYPES,
+            get_notification_type_label,
+            set_user_notification_preference,
+            build_opt_out_keyboard,
+        )
+
+        notif_type = callback.data.split(":", 1)[1].strip()
+        if notif_type not in NOTIFICATION_TYPES:
+            await callback.answer("❌ Невідомий тип сповіщень", show_alert=True)
+            return
+
+        tg_id = callback.from_user.id
+        label = get_notification_type_label(notif_type)
+        try:
+            await set_user_notification_preference(
+                tg_id,
+                notif_type,
+                is_enabled=True,
+                muted_until=None,
+            )
+            try:
+                await callback.message.edit_reply_markup(reply_markup=build_opt_out_keyboard(notif_type))
+            except Exception:
+                pass
+            await callback.answer(f"🔔 Сповіщення «{label}» знову увімкнено!")
+        except Exception as e:
+            logger.error(f"❌ Помилка увімкнення сповіщення {notif_type} для {tg_id}: {e}")
+            await callback.answer("❌ Помилка збереження налаштувань", show_alert=True)
+
+
 

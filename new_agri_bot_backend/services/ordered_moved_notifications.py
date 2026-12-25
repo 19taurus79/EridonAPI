@@ -8,6 +8,10 @@ from pandas import Timestamp
 
 from new_agri_bot_backend.config import TELEGRAM_BOT_TOKEN, ADMINS_ID, logger, SEND_NOTIFICATIONS
 from new_agri_bot_backend.services.send_telegram_notification import send_notification
+from new_agri_bot_backend.services.notification_preferences import (
+    is_user_notification_enabled,
+    build_opt_out_keyboard,
+)
 from new_agri_bot_backend.tables import Submissions, Users
 
 
@@ -188,21 +192,26 @@ async def notifications(bot: Bot, frame: pd.DataFrame):
 
         try:
             if telegram_id:
-                message_chunks = await split_message_into_chunks(message_text)
-                for chunk in message_chunks:
-                    if SEND_NOTIFICATIONS:
-                        await send_notification(
-                            bot=bot,
-                            chat_ids=[telegram_id],  # Передаем ID в списке
-                            text=chunk,
-                        )
-                    else:
-                        # В режиме разработки просто выводим в консоль
-                        logger.info(
-                            f"\n--- [DEV] Сообщение для {manager_name} (ID: {telegram_id}) ---"
-                        )
-                        logger.info(chunk)
-                        logger.info(f"--- [DEV] Конец сообщения для {manager_name} ---\n")
+                if await is_user_notification_enabled(telegram_id, "moved_items"):
+                    message_chunks = await split_message_into_chunks(message_text)
+                    opt_out_kb = build_opt_out_keyboard("moved_items")
+                    for idx, chunk in enumerate(message_chunks):
+                        if SEND_NOTIFICATIONS:
+                            await send_notification(
+                                bot=bot,
+                                chat_ids=[telegram_id],  # Передаем ID в списке
+                                text=chunk,
+                                reply_markup=opt_out_kb if idx == len(message_chunks) - 1 else None,
+                            )
+                        else:
+                            # В режиме разработки просто выводим в консоль
+                            logger.info(
+                                f"\n--- [DEV] Сообщение для {manager_name} (ID: {telegram_id}) ---"
+                            )
+                            logger.info(chunk)
+                            logger.info(f"--- [DEV] Конец сообщения для {manager_name} ---\n")
+                else:
+                    logger.info(f"🔇 Користувач {telegram_id} вимкнув сповіщення moved_items.")
             else:
                 logger.info(
                     f"!!! Увага: Telegram ID для менеджера '{manager_name}' не знайдено. Сповіщення не відправлено."
