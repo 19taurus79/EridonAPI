@@ -3146,7 +3146,7 @@ async def update_delivery(
                 }
 
         # Надіслати сповіщення менеджеру про взяття в роботу (робиться в кінці, коли DeliveryItems вже збережені)
-        if data.status == 'В роботі' and old_status != "Потрібні дані доставки":
+        if data.status == 'В роботі' and status_changed and old_status != "Потрібні дані доставки":
             # Планування нагадування для Нової Пошти через 15 хвилин
             if status_changed:
                 try:

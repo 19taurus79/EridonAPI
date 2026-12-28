@@ -345,15 +345,10 @@ def generate_printable_html(
             body {{ margin: 0; font-size: 12px; }}
             .info-grid {{ border: 1px solid #000; }}
             th {{ background-color: #333 !important; color: #fff !important; -webkit-print-color-adjust: exact; }}
-            .interactive-link-box {{ display: none !important; }}
         }}
     </style>
 </head>
 <body>
-    {f'''<div class="interactive-link-box" style="background: #eff6ff; border: 1px solid #93c5fd; border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; text-align: center;">
-        <div style="font-size: 13px; color: #1e3a8a; margin-bottom: 8px;"><strong>Інтерактивна версія відомості:</strong> чекбокси, підсвітка рядків та копіювання партій у 1 клік</div>
-        <a href="{html.escape(sheet_url)}" target="_blank" style="display: inline-block; background: #0284c7; color: #ffffff; text-decoration: none; font-weight: bold; padding: 10px 18px; border-radius: 6px; font-size: 14px;">Відкрити інтерактивну відомість</a>
-    </div>''' if sheet_url else ''}
     <div class="header">
         <h2>Відомість на відвантаження{title_suffix}</h2>
         <div class="meta">Згенеровано з автоматизованої системи логістики | Дата: {date}</div>
@@ -467,11 +462,9 @@ def generate_mailto_url(
 
     all_orders_text = "\n\n".join(order_blocks) if order_blocks else "(замовлення відсутні)"
 
-    sheet_line = f"Інтерактивна відомість (чекбокси, копіювання партій у 1 клік):\n{sheet_url}\n\n" if sheet_url else ""
-
     body = f"""Доброго дня!
 
-{sheet_line}Інформація щодо відвантаження ({delivery_type_str}):
+Інформація щодо відвантаження ({delivery_type_str}):
 {ttn_line}- Дата: {date}
 - Кількість заявок / доповнень: {len(orders_data)}
 
@@ -603,12 +596,6 @@ async def send_accountant_telegram(
             caption_text += tracking_link
 
     reply_markup = None
-    if sheet_url and sheet_url.startswith("https://"):
-        reply_markup = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text="📋 Відкрити інтерактивну відомість", url=sheet_url)]
-            ]
-        )
 
     try:
         # 1. Текстове повідомлення
