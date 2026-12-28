@@ -3603,6 +3603,55 @@ async def send_delivery_to_accountant(
             res_mail = {"success": False, "error": "Email не вказано для цього бухгалтера"}
             warnings.append("Email не вказано для обраного бухгалтера")
 
+    # Спеціальний режим: лише підготовка посилання на інтерактивну відомість (для mailto / Outlook)
+    if "prepare_sheet" in data.channels:
+        sheet_saved_prep = False
+        if sheet_token:
+            try:
+                is_np = bool(delivery_dict.get("ttn") and delivery_dict.get("ttn") != "Не вказано")
+                delivery_type_str = "Нова Пошта" if is_np else "Доставка / Самовивіз"
+                now_utc_prep = datetime.now(timezone.utc)
+                await AccountantSheet.insert(
+                    AccountantSheet(
+                        token=sheet_token,
+                        delivery_ids=[int(i) for i in target_delivery_ids],
+                        status="sent",
+                        delivery_type=delivery_type_str,
+                        delivery_date=delivery_dict.get("delivery_date") or "",
+                        ttn=delivery_dict.get("ttn") or "",
+                        accountant_name=accountant.name,
+                        comment=data.comment or "",
+                        orders_snapshot=orders_for_report,
+                        checked_keys=[],
+                        updated_after_sent=False,
+                        sent_at=now_utc_prep,
+                        updated_at=now_utc_prep,
+                    )
+                ).run()
+                sheet_saved_prep = True
+            except Exception as sheet_err:
+                logger.warning(f"Failed to persist AccountantSheet record (prepare_sheet): {sheet_err}")
+
+        return {
+            "status": "ok",
+            "accountant": {
+                "id": str(accountant.id),
+                "name": accountant.name,
+                "email": accountant.email,
+                "telegram_id": accountant.telegram_id,
+                "telegram_username": accountant.telegram_username,
+            },
+            "is_accountant_sent": False,
+            "delivery_ids": target_delivery_ids,
+            "telegram": {"success": False, "skipped": True},
+            "email": {"success": False, "skipped": True},
+            "mailto_url": mailto_url,
+            "warnings": warnings,
+            "printable_html": printable_html,
+            "sheet_token": sheet_token if sheet_saved_prep else None,
+            "sheet_url": sheet_url if sheet_saved_prep else None,
+        }
+
     # Спеціальний режим: зняття позначки відправки бухгалтеру (скидання бейджа)
     if "unmark" in data.channels:
         try:
