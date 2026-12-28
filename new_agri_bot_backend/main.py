@@ -227,6 +227,26 @@ admin_router = create_admin(
             menu_group="Користувачі",
         ),
         TableConfig(
+            table_class=AccountantSheet,
+            menu_group="Користувачі",
+            visible_columns=[
+                AccountantSheet.token,
+                AccountantSheet.status,
+                AccountantSheet.accountant_name,
+                AccountantSheet.ttn,
+                AccountantSheet.delivery_date,
+                AccountantSheet.sent_at,
+                AccountantSheet.completed_at,
+            ],
+            visible_filters=[
+                AccountantSheet.status,
+                AccountantSheet.accountant_name,
+                AccountantSheet.ttn,
+                AccountantSheet.token,
+            ],
+            order_by=[OrderBy(column=AccountantSheet.sent_at, ascending=False)],
+        ),
+        TableConfig(
             table_class=SchedulerJobConfig,
             menu_group="Планувальник",
             visible_columns=[
@@ -3745,11 +3765,14 @@ async def send_delivery_to_accountant(
                 logger.warning(f"Failed to persist AccountantSheet record: {sheet_err}")
 
         # Сповіщаємо всіх підключених логістів через WebSocket в реальному часі
+        event_text = f"Дані передано бухгалтеру: {accountant.name}"
+        if sheet_saved and sheet_url:
+            event_text += f"\nІнтерактивна відомість: {sheet_url}"
         for target_deliv_id in target_delivery_ids:
             await record_delivery_system_event(
                 delivery_id=target_deliv_id,
                 event_type="accountant_sent",
-                message_text=f"Дані передано бухгалтеру: {accountant.name}",
+                message_text=event_text,
                 actor_name="Система",
             )
 
@@ -3824,6 +3847,53 @@ def _serialize_accountant_sheet(sheet: AccountantSheet) -> dict:
         "question_text": sheet.question_text or "",
         "checked_keys": _parse_json_list(sheet.checked_keys),
         "orders": _parse_json_list(sheet.orders_snapshot),
+    }
+
+
+@app.get(
+    "/delivery/{delivery_id}/accountant-sheet",
+    tags=["05. Доставка та Логістичний Календар"],
+    summary="Отримати останню інтерактивну відомість бухгалтера для доставки",
+)
+async def get_latest_accountant_sheet_for_delivery(
+    delivery_id: int,
+    X_Telegram_Init_Data: str = Header(default=""),
+):
+    sheets = await AccountantSheet.objects().order_by(AccountantSheet.sent_at, ascending=False).limit(100).run()
+    matched = None
+    for s in sheets:
+        ids = _parse_json_list(s.delivery_ids)
+        if any(str(i) == str(delivery_id) for i in ids):
+            matched = s
+            break
+
+    if not matched:
+        return {"has_sheet": False}
+
+    orders = _parse_json_list(matched.orders_snapshot)
+    checked_keys = _parse_json_list(matched.checked_keys)
+    total_items = 0
+    checked_items = 0
+    for o_idx, order in enumerate(orders):
+        o_ref = order.get("order_ref") or "—"
+        for i_idx, item in enumerate(order.get("items") or []):
+            total_items += 1
+            key = item.get("key") or f"o{o_idx}_{o_ref}_i{i_idx}_{item.get('product') or ''}"
+            if key in checked_keys:
+                checked_items += 1
+
+    webapp_url = (os.getenv("WEBAPP_URL") or "https://telegram-mini-app-six-inky.vercel.app").rstrip("/")
+    return {
+        "has_sheet": True,
+        "token": matched.token,
+        "sheet_url": f"{webapp_url}/accountant/sheet/{matched.token}",
+        "status": matched.status or "sent",
+        "accountant_name": matched.accountant_name or "",
+        "sent_at": matched.sent_at.isoformat() if matched.sent_at else None,
+        "completed_at": matched.completed_at.isoformat() if matched.completed_at else None,
+        "question_text": matched.question_text or "",
+        "checked_count": checked_items,
+        "total_count": total_items,
     }
 
 
