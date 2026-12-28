@@ -567,3 +567,31 @@ class UserNotificationPreference(Table):
         return Readable(template="%s (%s)", columns=[cls.telegram_id, cls.notification_type])
 
 
+class AccountantSheet(Table):
+    """Інтерактивна відомість для бухгалтера з унікальним токеном доступу."""
+
+    id = UUID(primary_key=True)
+    token = Varchar(length=64, unique=True, required=True, index=True)
+    delivery_ids = JSONB(default=[])
+    status = Varchar(length=30, default="sent")
+    delivery_type = Varchar(length=100, default="", null=True)
+    delivery_date = Varchar(length=50, default="", null=True)
+    ttn = Varchar(length=255, default="", null=True)
+    accountant_name = Varchar(length=255, default="", null=True)
+    comment = Text(default="", null=True)
+    question_text = Text(default="", null=True)
+    orders_snapshot = JSONB(default=[])
+    checked_keys = JSONB(default=[])
+    updated_after_sent = Boolean(default=False)
+    sent_at = Timestamptz(default=TimestamptzNow())
+    updated_at = Timestamptz(default=TimestamptzNow())
+    completed_at = Timestamptz(null=True)
+
+    class Meta:
+        tablename = "accountant_sheet"
+
+    @classmethod
+    def get_readable(cls):
+        return Readable(template="%s (%s)", columns=[cls.token, cls.status])
+
+

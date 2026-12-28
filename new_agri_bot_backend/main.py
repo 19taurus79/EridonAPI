@@ -67,6 +67,7 @@ from .tables import (
     ClientManagerGuide,
     DetailsForOrders,
     Accountants,
+    AccountantSheet,
     ManagerAccountantGuide,
     SchedulerJobConfig,
     UserNotificationPreference,
@@ -284,12 +285,19 @@ admin_router = create_admin(
     site_name="Eridon Admin",
 )
 
-from .models import SendToAccountantRequest
+import secrets
+from .models import (
+    SendToAccountantRequest,
+    AccountantSheetProgressRequest,
+    AccountantSheetCompleteRequest,
+    AccountantSheetQuestionRequest,
+)
 from .services.accountant_service import (
     send_accountant_telegram,
     send_accountant_email,
     generate_printable_html,
     generate_mailto_url,
+    notify_logisticians_sheet_event,
 )
 
 
@@ -3536,8 +3544,28 @@ async def send_delivery_to_accountant(
         "comment": delivery.comment
     }
 
-    printable_html = generate_printable_html(delivery_dict, orders=orders_for_report, custom_comment=data.comment)
-    mailto_url = generate_mailto_url(accountant.email or "", delivery_dict, orders=orders_for_report, custom_comment=data.comment)
+    target_delivery_ids = data.delivery_ids if data.delivery_ids else [data.delivery_id]
+
+    webapp_url = (os.getenv("WEBAPP_URL") or "https://telegram-mini-app-six-inky.vercel.app").rstrip("/")
+    sheet_token = None
+    sheet_url = None
+    if "unmark" not in data.channels:
+        sheet_token = secrets.token_urlsafe(24)
+        sheet_url = f"{webapp_url}/accountant/sheet/{sheet_token}"
+
+    printable_html = generate_printable_html(
+        delivery_dict,
+        orders=orders_for_report,
+        custom_comment=data.comment,
+        sheet_url=sheet_url,
+    )
+    mailto_url = generate_mailto_url(
+        accountant.email or "",
+        delivery_dict,
+        orders=orders_for_report,
+        custom_comment=data.comment,
+        sheet_url=sheet_url,
+    )
 
     res_tg = {"success": False, "skipped": True}
     res_mail = {"success": False, "skipped": True}
@@ -3550,7 +3578,8 @@ async def send_delivery_to_accountant(
                 delivery_data=delivery_dict,
                 orders=orders_for_report,
                 printable_html=printable_html,
-                custom_comment=data.comment
+                custom_comment=data.comment,
+                sheet_url=sheet_url,
             )
             if not res_tg.get("success"):
                 warnings.append(f"Telegram: {res_tg.get('error')}")
@@ -3565,15 +3594,14 @@ async def send_delivery_to_accountant(
                 delivery_data=delivery_dict,
                 orders=orders_for_report,
                 printable_html=printable_html,
-                custom_comment=data.comment
+                custom_comment=data.comment,
+                sheet_url=sheet_url,
             )
             if not res_mail.get("success") and not res_mail.get("skipped"):
                 warnings.append(f"Email: {res_mail.get('error')}")
         else:
             res_mail = {"success": False, "error": "Email не вказано для цього бухгалтера"}
             warnings.append("Email не вказано для обраного бухгалтера")
-
-    target_delivery_ids = data.delivery_ids if data.delivery_ids else [data.delivery_id]
 
     # Спеціальний режим: зняття позначки відправки бухгалтеру (скидання бейджа)
     if "unmark" in data.channels:
@@ -3628,6 +3656,8 @@ async def send_delivery_to_accountant(
     )
 
     now_ts = datetime.now()
+    now_utc = datetime.now(timezone.utc)
+    sheet_saved = False
 
     # Фіксуємо передачу даних бухгалтеру в базі даних ТІЛЬКИ якщо дані реально відправлено
     if is_actually_sent:
@@ -3639,6 +3669,31 @@ async def send_delivery_to_accountant(
             }).where(Deliveries.id.is_in(target_delivery_ids)).run()
         except Exception as db_err:
             logger.warning(f"Failed to update accountant sent status in DB: {db_err}")
+
+        if sheet_token:
+            try:
+                is_np = bool(delivery_dict.get("ttn") and delivery_dict.get("ttn") != "Не вказано")
+                delivery_type_str = "Нова Пошта" if is_np else "Доставка / Самовивіз"
+                await AccountantSheet.insert(
+                    AccountantSheet(
+                        token=sheet_token,
+                        delivery_ids=[int(i) for i in target_delivery_ids],
+                        status="sent",
+                        delivery_type=delivery_type_str,
+                        delivery_date=delivery_dict.get("delivery_date") or "",
+                        ttn=delivery_dict.get("ttn") or "",
+                        accountant_name=accountant.name,
+                        comment=data.comment or "",
+                        orders_snapshot=orders_for_report,
+                        checked_keys=[],
+                        updated_after_sent=False,
+                        sent_at=now_utc,
+                        updated_at=now_utc,
+                    )
+                ).run()
+                sheet_saved = True
+            except Exception as sheet_err:
+                logger.warning(f"Failed to persist AccountantSheet record: {sheet_err}")
 
         # Сповіщаємо всіх підключених логістів через WebSocket в реальному часі
         for target_deliv_id in target_delivery_ids:
@@ -3684,7 +3739,156 @@ async def send_delivery_to_accountant(
         "email": res_mail,
         "mailto_url": mailto_url,
         "warnings": warnings,
-        "printable_html": printable_html
+        "printable_html": printable_html,
+        "sheet_token": sheet_token if (is_actually_sent and sheet_saved) else None,
+        "sheet_url": sheet_url if (is_actually_sent and sheet_saved) else None,
+    }
+
+
+def _serialize_accountant_sheet(sheet: AccountantSheet) -> dict:
+    return {
+        "token": sheet.token,
+        "delivery_ids": sheet.delivery_ids or [],
+        "status": sheet.status or "sent",
+        "delivery_type": sheet.delivery_type or "",
+        "delivery_date": sheet.delivery_date or "",
+        "ttn": sheet.ttn or "",
+        "accountant_name": sheet.accountant_name or "",
+        "sent_at": sheet.sent_at.isoformat() if sheet.sent_at else None,
+        "updated_at": sheet.updated_at.isoformat() if sheet.updated_at else None,
+        "updated_after_sent": bool(sheet.updated_after_sent),
+        "completed_at": sheet.completed_at.isoformat() if sheet.completed_at else None,
+        "comment": sheet.comment or "",
+        "question_text": sheet.question_text or "",
+        "checked_keys": sheet.checked_keys or [],
+        "orders": sheet.orders_snapshot or [],
+    }
+
+
+@app.get(
+    "/accountant-sheet/{token}",
+    tags=["05. Доставка та Логістичний Календар"],
+    summary="Отримати інтерактивну відомість бухгалтера за токеном",
+)
+async def get_accountant_sheet(token: str):
+    sheet = await AccountantSheet.objects().where(AccountantSheet.token == token).first().run()
+    if not sheet:
+        raise HTTPException(status_code=404, detail="Відомість не знайдено або посилання застаріло")
+    return _serialize_accountant_sheet(sheet)
+
+
+@app.post(
+    "/accountant-sheet/{token}/progress",
+    tags=["05. Доставка та Логістичний Календар"],
+    summary="Зберегти відмітки чекбоксів у відомості бухгалтера",
+)
+async def save_accountant_sheet_progress(token: str, data: AccountantSheetProgressRequest):
+    sheet = await AccountantSheet.objects().where(AccountantSheet.token == token).first().run()
+    if not sheet:
+        raise HTTPException(status_code=404, detail="Відомість не знайдено")
+
+    sheet.checked_keys = list(dict.fromkeys(data.checked_keys or []))
+    if sheet.status == "sent" and len(sheet.checked_keys) > 0:
+        sheet.status = "in_progress"
+    sheet.updated_at = datetime.now(timezone.utc)
+    await sheet.save().run()
+    return {"status": "ok", "checked_keys": sheet.checked_keys}
+
+
+@app.post(
+    "/accountant-sheet/{token}/complete",
+    tags=["05. Доставка та Логістичний Календар"],
+    summary="Позначити відомість як виписану та сповістити логістів у Telegram",
+)
+async def complete_accountant_sheet(token: str, data: AccountantSheetCompleteRequest):
+    sheet = await AccountantSheet.objects().where(AccountantSheet.token == token).first().run()
+    if not sheet:
+        raise HTTPException(status_code=404, detail="Відомість не знайдено")
+
+    now_ts = datetime.now(timezone.utc)
+    if data.checked_keys is not None:
+        sheet.checked_keys = list(dict.fromkeys(data.checked_keys))
+    sheet.status = "completed"
+    sheet.completed_at = now_ts
+    sheet.updated_at = now_ts
+    await sheet.save().run()
+
+    webapp_url = (os.getenv("WEBAPP_URL") or "https://telegram-mini-app-six-inky.vercel.app").rstrip("/")
+    sheet_url = f"{webapp_url}/accountant/sheet/{sheet.token}"
+
+    notified = await notify_logisticians_sheet_event(
+        sheet_data=_serialize_accountant_sheet(sheet),
+        event_type="completed",
+        note=data.note,
+        sheet_url=sheet_url,
+    )
+
+    for target_deliv_id in (sheet.delivery_ids or []):
+        try:
+            event_msg = f"Бухгалтер ({sheet.accountant_name or 'Бухгалтерія'}) виписав документи"
+            if data.note:
+                event_msg += f": {data.note}"
+            await record_delivery_system_event(
+                delivery_id=int(target_deliv_id),
+                event_type="accountant_completed",
+                message_text=event_msg,
+                actor_name=sheet.accountant_name or "Бухгалтер",
+            )
+        except Exception as ev_err:
+            logger.warning(f"Failed to record accountant_completed event for delivery {target_deliv_id}: {ev_err}")
+
+    return {
+        "status": "ok",
+        "completed_at": now_ts.isoformat(),
+        "notified": notified,
+        "message": "Відомість позначено як виписану",
+    }
+
+
+@app.post(
+    "/accountant-sheet/{token}/question",
+    tags=["05. Доставка та Логістичний Календар"],
+    summary="Надіслати питання від бухгалтера логістам у Telegram",
+)
+async def report_accountant_sheet_question(token: str, data: AccountantSheetQuestionRequest):
+    sheet = await AccountantSheet.objects().where(AccountantSheet.token == token).first().run()
+    if not sheet:
+        raise HTTPException(status_code=404, detail="Відомість не знайдено")
+
+    message = (data.message or "").strip()
+    if not message:
+        raise HTTPException(status_code=400, detail="Текст питання не може бути порожнім")
+
+    sheet.status = "question"
+    sheet.question_text = message
+    sheet.updated_at = datetime.now(timezone.utc)
+    await sheet.save().run()
+
+    webapp_url = (os.getenv("WEBAPP_URL") or "https://telegram-mini-app-six-inky.vercel.app").rstrip("/")
+    sheet_url = f"{webapp_url}/accountant/sheet/{sheet.token}"
+
+    notified = await notify_logisticians_sheet_event(
+        sheet_data=_serialize_accountant_sheet(sheet),
+        event_type="question",
+        note=message,
+        sheet_url=sheet_url,
+    )
+
+    for target_deliv_id in (sheet.delivery_ids or []):
+        try:
+            await record_delivery_system_event(
+                delivery_id=int(target_deliv_id),
+                event_type="accountant_question",
+                message_text=f"Питання від бухгалтера ({sheet.accountant_name or 'Бухгалтерія'}): {message}",
+                actor_name=sheet.accountant_name or "Бухгалтер",
+            )
+        except Exception as ev_err:
+            logger.warning(f"Failed to record accountant_question event for delivery {target_deliv_id}: {ev_err}")
+
+    return {
+        "status": "ok",
+        "notified": notified,
+        "message": "Питання надіслано логістам",
     }
 
 

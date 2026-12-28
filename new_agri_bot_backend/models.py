@@ -390,3 +390,16 @@ class SendToAccountantRequest(BaseModel):
     ttn: Optional[str] = None
 
 
+class AccountantSheetProgressRequest(BaseModel):
+    checked_keys: List[str] = []
+
+
+class AccountantSheetCompleteRequest(BaseModel):
+    note: Optional[str] = None
+    checked_keys: Optional[List[str]] = None
+
+
+class AccountantSheetQuestionRequest(BaseModel):
+    message: str
+
+

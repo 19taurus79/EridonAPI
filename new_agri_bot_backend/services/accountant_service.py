@@ -8,7 +8,7 @@ import logging
 import smtplib
 from urllib.parse import quote
 
-from aiogram.types import BufferedInputFile
+from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, InlineKeyboardButton
 from ..config import (
     bot,
     SMTP_HOST,
@@ -18,6 +18,9 @@ from ..config import (
     SMTP_FROM,
     SMTP_USE_TLS,
     SMTP_USE_SSL,
+    LOGISTICS_TELEGRAM_IDS,
+    ADMINS_ID,
+    SEND_NOTIFICATIONS,
 )
 
 logger = logging.getLogger("agri_bot")
@@ -133,7 +136,13 @@ def format_delivery_subject(delivery_data: dict, orders: list = None) -> str:
     return f"[Доставка] Відомість: {client_part}{order_part} | Дата: {date}{mgr_part}"
 
 
-def generate_printable_html(delivery_data: dict, orders: list = None, custom_comment: str = None, items: list = None) -> str:
+def generate_printable_html(
+    delivery_data: dict,
+    orders: list = None,
+    custom_comment: str = None,
+    items: list = None,
+    sheet_url: str = None,
+) -> str:
     """
     Генерує чистий HTML-документ печаткової форми відомості відвантаження
     зі структурованим групуванням по Доповненнях та Клієнтах.
@@ -336,10 +345,15 @@ def generate_printable_html(delivery_data: dict, orders: list = None, custom_com
             body {{ margin: 0; font-size: 12px; }}
             .info-grid {{ border: 1px solid #000; }}
             th {{ background-color: #333 !important; color: #fff !important; -webkit-print-color-adjust: exact; }}
+            .interactive-link-box {{ display: none !important; }}
         }}
     </style>
 </head>
 <body>
+    {f'''<div class="interactive-link-box" style="background: #eff6ff; border: 1px solid #93c5fd; border-radius: 8px; padding: 14px 16px; margin-bottom: 18px; text-align: center;">
+        <div style="font-size: 13px; color: #1e3a8a; margin-bottom: 8px;"><strong>Інтерактивна версія відомості:</strong> чекбокси, підсвітка рядків та копіювання партій у 1 клік</div>
+        <a href="{html.escape(sheet_url)}" target="_blank" style="display: inline-block; background: #0284c7; color: #ffffff; text-decoration: none; font-weight: bold; padding: 10px 18px; border-radius: 6px; font-size: 14px;">Відкрити інтерактивну відомість</a>
+    </div>''' if sheet_url else ''}
     <div class="header">
         <h2>Відомість на відвантаження{title_suffix}</h2>
         <div class="meta">Згенеровано з автоматизованої системи логістики | Дата: {date}</div>
@@ -385,7 +399,14 @@ def generate_printable_html(delivery_data: dict, orders: list = None, custom_com
     return html_content
 
 
-def generate_mailto_url(accountant_email: str, delivery_data: dict, orders: list = None, custom_comment: str = None, items: list = None) -> str:
+def generate_mailto_url(
+    accountant_email: str,
+    delivery_data: dict,
+    orders: list = None,
+    custom_comment: str = None,
+    items: list = None,
+    sheet_url: str = None,
+) -> str:
     """
     Формує посилання mailto для відкриття поштової програми (Outlook, Thunderbird тощо)
     зі структурованим групуванням по доповненнях і клієнтах.
@@ -446,9 +467,11 @@ def generate_mailto_url(accountant_email: str, delivery_data: dict, orders: list
 
     all_orders_text = "\n\n".join(order_blocks) if order_blocks else "(замовлення відсутні)"
 
+    sheet_line = f"Інтерактивна відомість (чекбокси, копіювання партій у 1 клік):\n{sheet_url}\n\n" if sheet_url else ""
+
     body = f"""Доброго дня!
 
-Інформація щодо відвантаження ({delivery_type_str}):
+{sheet_line}Інформація щодо відвантаження ({delivery_type_str}):
 {ttn_line}- Дата: {date}
 - Кількість заявок / доповнень: {len(orders_data)}
 
@@ -468,7 +491,8 @@ async def send_accountant_telegram(
     orders: list = None,
     printable_html: str = "",
     custom_comment: str = None,
-    items: list = None
+    items: list = None,
+    sheet_url: str = None,
 ) -> dict:
     """
     Надсилає структуроване повідомлення та файл друкованої форми в Telegram бухгалтеру
@@ -578,13 +602,22 @@ async def send_accountant_telegram(
         if tracking_link:
             caption_text += tracking_link
 
+    reply_markup = None
+    if sheet_url and sheet_url.startswith("https://"):
+        reply_markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📋 Відкрити інтерактивну відомість", url=sheet_url)]
+            ]
+        )
+
     try:
         # 1. Текстове повідомлення
         await bot.send_message(
             chat_id=telegram_id,
             text=caption_text,
             parse_mode="HTML",
-            disable_web_page_preview=True
+            disable_web_page_preview=True,
+            reply_markup=reply_markup,
         )
 
         # 2. Вкладення HTML-файлу печаткової форми
@@ -647,7 +680,8 @@ async def send_accountant_email(
     orders: list = None,
     printable_html: str = "",
     custom_comment: str = None,
-    items: list = None
+    items: list = None,
+    sheet_url: str = None,
 ) -> dict:
     """
     Надсилає лист на пошту бухгалтера з таблицею та вкладенням HTML печаткової форми
@@ -682,3 +716,67 @@ async def send_accountant_email(
     except Exception as e:
         logger.error(f"Error sending email to {to_email}: {e}")
         return {"success": False, "error": str(e)}
+
+
+async def notify_logisticians_sheet_event(
+    sheet_data: dict,
+    event_type: str,
+    note: str = None,
+    sheet_url: str = None,
+) -> bool:
+    """
+    Надсилає Telegram-сповіщення логістам (та адмінам), коли бухгалтер
+    позначив відомість як 'Готово / Виписано' або надіслав питання.
+    """
+    if not SEND_NOTIFICATIONS:
+        logger.info("🔇 Сповіщення вимкнено (SEND_NOTIFICATIONS=false). Пропускаємо notify_logisticians_sheet_event.")
+        return False
+
+    recipients = list(set(list(LOGISTICS_TELEGRAM_IDS or []) + list(ADMINS_ID or [])))
+    if not recipients:
+        return False
+
+    delivery_ids = sheet_data.get("delivery_ids") or []
+    ids_str = ", ".join(f"#{d_id}" for d_id in delivery_ids) if delivery_ids else "—"
+    acc_name = html.escape(str(sheet_data.get("accountant_name") or "Бухгалтер"))
+    ttn = str(sheet_data.get("ttn") or "").strip()
+    ttn_line = f"📦 <b>ТТН:</b> <code>{html.escape(ttn)}</code>\n" if ttn else ""
+
+    if event_type == "completed":
+        header = "✅ <b>Бухгалтер виписав документи!</b>"
+        note_line = f"💬 <b>Коментар:</b> {html.escape(note)}\n" if note else ""
+    else:
+        header = "❓ <b>Питання від бухгалтера по відомості!</b>"
+        note_line = f"💬 <b>Питання:</b> {html.escape(note or '—')}\n"
+
+    text = (
+        f"{header}\n\n"
+        f"🚚 <b>Доставки:</b> {ids_str}\n"
+        f"👩‍💼 <b>Бухгалтер:</b> {acc_name}\n"
+        f"{ttn_line}"
+        f"{note_line}"
+    )
+
+    reply_markup = None
+    if sheet_url and sheet_url.startswith("https://"):
+        reply_markup = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="📋 Відкрити відомість", url=sheet_url)]
+            ]
+        )
+
+    sent_any = False
+    for chat_id in recipients:
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+            sent_any = True
+        except Exception as e:
+            logger.warning(f"Failed to notify logistician {chat_id} about accountant sheet {event_type}: {e}")
+
+    return sent_any
