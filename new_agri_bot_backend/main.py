@@ -3600,6 +3600,7 @@ async def send_delivery_to_accountant(
                 printable_html=printable_html,
                 custom_comment=data.comment,
                 sheet_url=sheet_url,
+                sheet_token=sheet_token,
             )
             if not res_tg.get("success"):
                 warnings.append(f"Telegram: {res_tg.get('error')}")

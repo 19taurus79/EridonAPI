@@ -860,6 +860,35 @@ def generate_mailto_url(
     return f"mailto:{accountant_email}?subject={quote(subject)}&body={quote(body)}"
 
 
+def group_orders_by_client(orders_data: list) -> list:
+    """
+    Групує замовлення по клієнтах у стабільному порядку:
+    [{"client": str, "manager": str, "order_refs": list[str], "items_count": int}, ...]
+    """
+    groups = []
+    index_by_client = {}
+    for o in (orders_data or []):
+        if not isinstance(o, dict):
+            continue
+        client_name = str(o.get("client") or "Не вказано").strip()
+        if client_name not in index_by_client:
+            index_by_client[client_name] = len(groups)
+            groups.append({
+                "client": client_name,
+                "manager": str(o.get("manager") or "").strip(),
+                "order_refs": [],
+                "items_count": 0,
+            })
+        grp = groups[index_by_client[client_name]]
+        if not grp["manager"] and o.get("manager"):
+            grp["manager"] = str(o.get("manager")).strip()
+        ref = str(o.get("order_ref") or "").strip()
+        if ref and ref != "—" and ref not in grp["order_refs"]:
+            grp["order_refs"].append(ref)
+        grp["items_count"] += len(o.get("items") or [])
+    return groups
+
+
 async def send_accountant_telegram(
     telegram_id: int,
     delivery_data: dict,
@@ -868,128 +897,78 @@ async def send_accountant_telegram(
     custom_comment: str = None,
     items: list = None,
     sheet_url: str = None,
+    sheet_token: str = None,
 ) -> dict:
     """
-    Надсилає структуроване повідомлення та файл друкованої форми в Telegram бухгалтеру
-    з чітким розділенням на клієнтів та доповнення.
+    Надсилає бухгалтеру в Telegram компактні картки по кожному клієнту
+    з інлайн-кнопкою '✅ Готово' + вкладення офлайн-HTML відомості.
     """
     if not telegram_id or int(telegram_id) == 0:
         return {"success": False, "error": "Telegram ID бухгалтера не вказано"}
 
     orders_data = _normalize_orders_data(delivery_data, orders, items)
+    client_groups = group_orders_by_client(orders_data)
 
     ttn = (delivery_data.get("ttn") or "").strip()
     date = html.escape(str(delivery_data.get("delivery_date") or delivery_data.get("date") or ""))
     is_np = bool(ttn and ttn != "Не вказано")
 
-    if is_np:
-        header_title = "📦 <b>[Нова Пошта] ВІДОМІСТЬ НА ВІДВАНТАЖЕННЯ</b>"
-        ttn_info = f"📦 <b>ТТН:</b> <code>{html.escape(ttn)}</code>\n"
-        tracking_link = f"\n🔗 <a href=\"https://novaposhta.ua/tracking/{html.escape(ttn)}\">Відстежити на сайті Нової Пошти</a>"
-    else:
-        header_title = "🚚 <b>[Доставка] ВІДОМІСТЬ НА ВІДВАНТАЖЕННЯ</b>"
-        ttn_info = ""
-        tracking_link = ""
-
-    blocks = []
-
-    for order in orders_data:
-        o_ref = html.escape(str(order.get("order_ref") or "—"))
-        o_client = html.escape(str(order.get("client") or "Не вказано"))
-        o_manager = html.escape(str(order.get("manager") or ""))
-        o_address = html.escape(str(order.get("address") or ""))
-        o_comment = html.escape(str(order.get("comment") or ""))
-
-        items_lines = []
-        for it in order.get("items", []):
-            prod = html.escape(str(it.get("nomenclature") or it.get("product") or ""))
-            qty = float(it.get("quantity") or 0)
-
-            parties = it.get("parties") or []
-            p_strs = []
-            for p in parties:
-                if isinstance(p, dict):
-                    p_name = html.escape(str(p.get("party") or ""))
-                    p_q = p.get("party_quantity")
-                    if p_q is None or p_q == "":
-                        p_q = p.get("moved_q") or 0
-                    p_wh = html.escape(str(p.get("warehouse") or "").strip())
-                    if p_wh:
-                        p_strs.append(f"{p_name} — {p_q} шт (склад: {p_wh})")
-                    else:
-                        p_strs.append(f"{p_name} ({p_q})")
-                elif isinstance(p, str):
-                    p_strs.append(html.escape(p))
-            parties_part = f"\n   ↳ <i>Партії: {', '.join(p_strs)}</i>" if p_strs else ""
-            items_lines.append(f"▫️ <b>{prod}</b> — <b>{qty:g}</b> шт{parties_part}")
-
-        items_text = "\n".join(items_lines) if items_lines else "<i>(товари не вказані)</i>"
-
-        mgr_line = f"👨‍💼 <b>Менеджер:</b> {o_manager}\n" if o_manager else ""
-        addr_line = f"📍 <b>Адреса:</b> {o_address}\n" if o_address else ""
-        comment_line = f"💬 <b>Примітка:</b> <i>{o_comment}</i>\n" if o_comment else ""
-
-        block = (
-            f"━━━━━━━━━━━━━━━━━━━━\n"
-            f"🏢 <b>Клієнт:</b> {o_client}\n"
-            f"📄 <b>Доповнення:</b> <code>#{o_ref}</code>\n"
-            f"{mgr_line}{addr_line}{comment_line}"
-            f"<b>Товари та партії:</b>\n{items_text}"
-        )
-        blocks.append(block)
-
-    orders_content = "\n\n".join(blocks)
-
-    caption_text = (
-        f"{header_title}\n\n"
-        f"{ttn_info}"
-        f"📅 <b>Дата:</b> {date}\n"
-        f"📋 <b>Кількість заявок:</b> {len(orders_data)}\n\n"
-        f"{orders_content}\n"
-    )
-
-    if custom_comment:
-        caption_text += f"\n━━━━━━━━━━━━━━━━━━━━\n💬 <b>Коментар:</b> {html.escape(custom_comment)}\n"
-
-    if tracking_link:
-        caption_text += tracking_link
-
-    # Захист від перевищення ліміту Telegram (4096 символів)
-    if len(caption_text) > 4000:
-        logger.warning(f"Telegram message too long ({len(caption_text)} chars). Compacting.")
-        compact_blocks = []
-        for o in orders_data:
-            c_ref = html.escape(str(o.get("order_ref") or "—"))
-            c_client = html.escape(str(o.get("client") or "Не вказано"))
-            c_cnt = len(o.get("items", []))
-            compact_blocks.append(f"• <b>{c_client}</b> (Доп: <code>#{c_ref}</code>) — {c_cnt} поз.")
-
-        caption_text = (
-            f"{header_title}\n\n"
-            f"{ttn_info}"
-            f"📅 <b>Дата:</b> {date}\n"
-            f"📋 <b>Заявки у відомості ({len(orders_data)}):</b>\n"
-            + "\n".join(compact_blocks)
-            + f"\n\n📄 <i>Повний перелік позицій і складських партій дивіться у прикріпленому файлі відомості.</i>\n"
-        )
-        if custom_comment:
-            caption_text += f"\n━━━━━━━━━━━━━━━━━━━━\n💬 <b>Коментар:</b> {html.escape(custom_comment)}\n"
-        if tracking_link:
-            caption_text += tracking_link
-
-    reply_markup = None
+    header_title = "📦 <b>Нова Пошта — виписка</b>" if is_np else "🚚 <b>Доставка — виписка</b>"
+    ttn_line = f"📦 <b>ТТН:</b> <code>{html.escape(ttn)}</code>\n" if is_np else ""
+    date_line = f"📅 <b>Дата:</b> {date}\n" if date else ""
+    comment_line = f"💬 <b>Коментар:</b> {html.escape(custom_comment)}\n" if custom_comment else ""
 
     try:
-        # 1. Текстове повідомлення
-        await bot.send_message(
-            chat_id=telegram_id,
-            text=caption_text,
-            parse_mode="HTML",
-            disable_web_page_preview=True,
-            reply_markup=reply_markup,
-        )
+        # 1. Компактна картка по кожному клієнту з кнопкою "✅ Готово"
+        for c_idx, grp in enumerate(client_groups):
+            c_name = html.escape(grp["client"])
+            refs_str = ", ".join(f"<code>#{html.escape(r)}</code>" for r in grp["order_refs"]) if grp["order_refs"] else "—"
+            mgr_line = f"👨‍💼 <b>Менеджер:</b> {html.escape(grp['manager'])}\n" if grp["manager"] else ""
+            card_text = (
+                f"{header_title}\n\n"
+                f"🏢 <b>Клієнт:</b> {c_name}\n"
+                f"📄 <b>Доповнення:</b> {refs_str}\n"
+                f"📋 <b>Позицій:</b> {grp['items_count']}\n"
+                f"{mgr_line}"
+                f"{ttn_line}"
+                f"{date_line}"
+                f"{comment_line}"
+                f"\n<i>Натисніть «Готово» після виписки накладної.</i>"
+            )
 
-        # 2. Вкладення HTML-файлу печаткової форми
+            reply_markup = None
+            if sheet_token:
+                cb_data = f"acc_done:{sheet_token}:{c_idx}"
+                if len(cb_data.encode("utf-8")) <= 64:
+                    reply_markup = InlineKeyboardMarkup(
+                        inline_keyboard=[
+                            [InlineKeyboardButton(text="✅ Готово", callback_data=cb_data)]
+                        ]
+                    )
+
+            await bot.send_message(
+                chat_id=telegram_id,
+                text=card_text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+
+        # Fallback, якщо список клієнтів порожній
+        if not client_groups:
+            fallback_text = (
+                f"{header_title}\n\n"
+                f"{ttn_line}{date_line}{comment_line}"
+                f"<i>Повний перелік у прикріпленому файлі відомості.</i>"
+            )
+            await bot.send_message(
+                chat_id=telegram_id,
+                text=fallback_text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+
+        # 2. Вкладення автономного інтерактивного HTML-файлу
         if printable_html:
             html_bytes = printable_html.encode("utf-8")
             file_tag = ttn if is_np else str(delivery_data.get('id') or 'delivery')
@@ -997,7 +976,7 @@ async def send_accountant_telegram(
                 file=html_bytes,
                 filename=f"Vidomist_{file_tag}.html"
             )
-            first_client = orders_data[0].get("client") if orders_data else (delivery_data.get("client") or "")
+            first_client = client_groups[0]["client"] if client_groups else (delivery_data.get("client") or "")
             doc_caption = f"📄 Відомість ({'ТТН: ' + ttn if is_np else first_client})"
             await bot.send_document(
                 chat_id=telegram_id,
@@ -1149,3 +1128,84 @@ async def notify_logisticians_sheet_event(
             logger.warning(f"Failed to notify logistician {chat_id} about accountant sheet {event_type}: {e}")
 
     return sent_any
+
+
+async def notify_client_invoice_ready(
+    client_name: str,
+    order_refs: list,
+    accountant_name: str,
+    delivery_ids: list,
+    manager_name: str = "",
+    ttn: str = "",
+) -> int:
+    """
+    Сповіщає логістів, адмінів та менеджера клієнта про те,
+    що бухгалтер натиснув '✅ Готово' по накладній клієнта.
+    Повертає кількість успішно надісланих повідомлень.
+    """
+    if not SEND_NOTIFICATIONS:
+        logger.info("🔇 Сповіщення вимкнено (SEND_NOTIFICATIONS=false). Пропускаємо notify_client_invoice_ready.")
+        return 0
+
+    from ..tables import Users, Deliveries
+
+    recipients = set(list(LOGISTICS_TELEGRAM_IDS or []) + list(ADMINS_ID or []))
+
+    # Шукаємо менеджера по імені або username
+    mgr_clean = (manager_name or "").strip()
+    if mgr_clean:
+        try:
+            mgr_user = None
+            if mgr_clean.isdigit():
+                mgr_user = await Users.objects().where(Users.telegram_id == int(mgr_clean)).first().run()
+            if not mgr_user:
+                mgr_user = await Users.objects().where(
+                    (Users.full_name_for_orders.ilike(mgr_clean))
+                    | (Users.username.ilike(mgr_clean.lstrip("@")))
+                ).first().run()
+            if mgr_user and mgr_user.telegram_id:
+                recipients.add(int(mgr_user.telegram_id))
+        except Exception as e:
+            logger.warning(f"Failed to resolve manager '{mgr_clean}' for accountant ready alert: {e}")
+
+    # Також додаємо created_by із доставок (якщо не збігається з уже доданими)
+    for d_id in (delivery_ids or []):
+        try:
+            deliv = await Deliveries.objects().where(Deliveries.id == int(d_id)).first().run()
+            if deliv and deliv.created_by:
+                recipients.add(int(deliv.created_by))
+        except Exception:
+            pass
+
+    if not recipients:
+        return 0
+
+    ids_str = ", ".join(f"#{d_id}" for d_id in (delivery_ids or [])) or "—"
+    refs_str = ", ".join(f"<code>#{html.escape(str(r))}</code>" for r in (order_refs or [])) or "—"
+    ttn_line = f"📦 <b>ТТН:</b> <code>{html.escape(ttn)}</code>\n" if (ttn and ttn != "Не вказано") else ""
+    mgr_line = f"👨‍💼 <b>Менеджер:</b> {html.escape(mgr_clean)}\n" if mgr_clean else ""
+
+    text = (
+        f"✅ <b>Накладна готова!</b>\n\n"
+        f"🏢 <b>Клієнт:</b> {html.escape(client_name or 'Не вказано')}\n"
+        f"📄 <b>Доповнення:</b> {refs_str}\n"
+        f"🚚 <b>Доставки:</b> {ids_str}\n"
+        f"👩‍💼 <b>Бухгалтер:</b> {html.escape(accountant_name or 'Бухгалтерія')}\n"
+        f"{mgr_line}"
+        f"{ttn_line}"
+    )
+
+    sent_count = 0
+    for chat_id in recipients:
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                parse_mode="HTML",
+                disable_web_page_preview=True,
+            )
+            sent_count += 1
+        except Exception as e:
+            logger.warning(f"Failed to send invoice-ready notification to {chat_id}: {e}")
+
+    return sent_count

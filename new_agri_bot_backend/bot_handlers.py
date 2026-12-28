@@ -785,5 +785,132 @@ def setup_bot_handlers(dp: Dispatcher):
             logger.error(f"❌ Помилка увімкнення сповіщення {notif_type} для {tg_id}: {e}")
             await callback.answer("❌ Помилка збереження налаштувань", show_alert=True)
 
+    @dp.callback_query(F.data.startswith("acc_done:"))
+    async def handle_accountant_client_done(callback: CallbackQuery):
+        """
+        Обробляє натискання кнопки '✅ Готово' бухгалтером у Telegram-картці клієнта:
+        1. Оновлює статус у AccountantSheet (окремо по клієнту, і завершує всю відомість, коли готові всі).
+        2. Прибирає кнопку та змінює повідомлення на '✅ Готово'.
+        3. Сповіщає логістів, адмінів і менеджера клієнта.
+        4. Пише системну подію у чат доставки.
+        """
+        import json as _json
+        from datetime import datetime, timezone
+        from zoneinfo import ZoneInfo
+        from .tables import AccountantSheet
+        from .services.accountant_service import (
+            group_orders_by_client,
+            notify_client_invoice_ready,
+        )
+        from .delivery_chat import record_delivery_system_event
+
+        parts = callback.data.split(":", 2)
+        if len(parts) != 3:
+            await callback.answer("❌ Некоректні дані кнопки", show_alert=True)
+            return
+
+        _, sheet_token, c_idx_str = parts
+        try:
+            c_idx = int(c_idx_str)
+        except ValueError:
+            await callback.answer("❌ Некоректний індекс клієнта", show_alert=True)
+            return
+
+        try:
+            sheet = await AccountantSheet.objects().where(AccountantSheet.token == sheet_token).first().run()
+            if not sheet:
+                await callback.answer("⚠️ Відомість не знайдено", show_alert=True)
+                return
+
+            def _to_list(val):
+                if isinstance(val, list):
+                    return val
+                if isinstance(val, str):
+                    try:
+                        parsed = _json.loads(val)
+                        return parsed if isinstance(parsed, list) else []
+                    except Exception:
+                        return []
+                return []
+
+            orders = _to_list(sheet.orders_snapshot)
+            checked_keys = _to_list(sheet.checked_keys)
+            delivery_ids = _to_list(sheet.delivery_ids)
+            client_groups = group_orders_by_client(orders)
+
+            if c_idx < 0 or c_idx >= len(client_groups):
+                await callback.answer("⚠️ Клієнта не знайдено у відомості", show_alert=True)
+                return
+
+            grp = client_groups[c_idx]
+            marker = f"__client_done__:{c_idx}"
+            already_done = marker in checked_keys
+
+            kiev_now = datetime.now(ZoneInfo("Europe/Kyiv")).strftime("%d.%m о %H:%M")
+
+            # Оновлюємо повідомлення бухгалтера: прибираємо кнопку та додаємо відмітку "✅ Готово"
+            try:
+                old_html = callback.message.html_text or callback.message.text or ""
+                if "✅ <b>Готово" not in old_html:
+                    new_text = f"{old_html}\n\n✅ <b>Готово!</b> (виписано {kiev_now})"
+                    await callback.message.edit_text(
+                        text=new_text,
+                        parse_mode="HTML",
+                        reply_markup=None,
+                    )
+                else:
+                    await callback.message.edit_reply_markup(reply_markup=None)
+            except Exception as edit_err:
+                logger.warning(f"Could not edit accountant card message: {edit_err}")
+
+            if already_done:
+                await callback.answer("ℹ️ Вже позначено як готово")
+                return
+
+            checked_keys.append(marker)
+            sheet.checked_keys = checked_keys
+            now_utc = datetime.now(timezone.utc)
+            sheet.updated_at = now_utc
+
+            all_clients_done = all(
+                f"__client_done__:{i}" in checked_keys for i in range(len(client_groups))
+            )
+            if all_clients_done:
+                sheet.status = "completed"
+                sheet.completed_at = now_utc
+            elif sheet.status == "sent":
+                sheet.status = "in_progress"
+
+            await sheet.save().run()
+
+            sent_count = await notify_client_invoice_ready(
+                client_name=grp["client"],
+                order_refs=grp["order_refs"],
+                accountant_name=sheet.accountant_name or callback.from_user.full_name or "Бухгалтер",
+                delivery_ids=delivery_ids,
+                manager_name=grp["manager"],
+                ttn=sheet.ttn or "",
+            )
+
+            for d_id in delivery_ids:
+                try:
+                    refs_txt = ", ".join(f"#{r}" for r in grp["order_refs"]) if grp["order_refs"] else ""
+                    event_msg = f"Бухгалтер ({sheet.accountant_name or 'Бухгалтерія'}) виписав накладну: {grp['client']}"
+                    if refs_txt:
+                        event_msg += f" ({refs_txt})"
+                    await record_delivery_system_event(
+                        delivery_id=int(d_id),
+                        event_type="accountant_completed",
+                        message_text=event_msg,
+                        actor_name=sheet.accountant_name or "Бухгалтер",
+                    )
+                except Exception as ev_err:
+                    logger.warning(f"Failed to record accountant_completed event for delivery {d_id}: {ev_err}")
+
+            await callback.answer(f"✅ Готово! Сповіщено: {sent_count} ос.")
+        except Exception as e:
+            logger.error(f"❌ Помилка обробки acc_done для {sheet_token}:{c_idx}: {e}")
+            await callback.answer("❌ Помилка при збереженні статусу", show_alert=True)
+
 
 
