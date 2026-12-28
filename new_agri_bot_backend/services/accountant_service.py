@@ -599,6 +599,9 @@ def generate_printable_html(
             </tbody>
         </table>
     </div>
+    <div style="margin-top:14px;padding:12px 14px;background:#ecfdf5;border:1px solid #6ee7b7;border-radius:8px;color:#065f46;font-size:13px;text-align:center;">
+        <strong>Після виписки документів, будь ласка, натисніть кнопку «✅ Готово» у Telegram-боті</strong> — логісти та менеджер одразу отримають сповіщення.
+    </div>
 </div>
 <div class="toast" id="toast"></div>
 <script>
@@ -855,7 +858,7 @@ def generate_mailto_url(
     if custom_comment:
         body += f"\n━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\nКоментар для бухгалтера: {custom_comment}\n"
 
-    body += "\n---\nЗгенеровано з додатку логістики"
+    body += "\n---\n⚠️ Після виписки документів, будь ласка, натисніть кнопку «✅ Готово» у Telegram-боті.\nЗгенеровано з додатку логістики"
 
     return f"mailto:{accountant_email}?subject={quote(subject)}&body={quote(body)}"
 
