@@ -3794,10 +3794,23 @@ async def send_delivery_to_accountant(
     }
 
 
+def _parse_json_list(value) -> list:
+    """Piccolo иногда возвращает JSONB как строку — безопасно нормализуем в list."""
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+    return []
+
+
 def _serialize_accountant_sheet(sheet: AccountantSheet) -> dict:
     return {
         "token": sheet.token,
-        "delivery_ids": sheet.delivery_ids or [],
+        "delivery_ids": _parse_json_list(sheet.delivery_ids),
         "status": sheet.status or "sent",
         "delivery_type": sheet.delivery_type or "",
         "delivery_date": sheet.delivery_date or "",
@@ -3809,8 +3822,8 @@ def _serialize_accountant_sheet(sheet: AccountantSheet) -> dict:
         "completed_at": sheet.completed_at.isoformat() if sheet.completed_at else None,
         "comment": sheet.comment or "",
         "question_text": sheet.question_text or "",
-        "checked_keys": sheet.checked_keys or [],
-        "orders": sheet.orders_snapshot or [],
+        "checked_keys": _parse_json_list(sheet.checked_keys),
+        "orders": _parse_json_list(sheet.orders_snapshot),
     }
 
 
@@ -3872,7 +3885,7 @@ async def complete_accountant_sheet(token: str, data: AccountantSheetCompleteReq
         sheet_url=sheet_url,
     )
 
-    for target_deliv_id in (sheet.delivery_ids or []):
+    for target_deliv_id in _parse_json_list(sheet.delivery_ids):
         try:
             event_msg = f"Бухгалтер ({sheet.accountant_name or 'Бухгалтерія'}) виписав документи"
             if data.note:
@@ -3923,7 +3936,7 @@ async def report_accountant_sheet_question(token: str, data: AccountantSheetQues
         sheet_url=sheet_url,
     )
 
-    for target_deliv_id in (sheet.delivery_ids or []):
+    for target_deliv_id in _parse_json_list(sheet.delivery_ids):
         try:
             await record_delivery_system_event(
                 delivery_id=int(target_deliv_id),
