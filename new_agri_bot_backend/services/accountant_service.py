@@ -962,7 +962,7 @@ async def send_accountant_telegram(
             fallback_text = (
                 f"{header_title}\n\n"
                 f"{ttn_line}{date_line}{comment_line}"
-                f"<i>Повний перелік у прикріпленому файлі відомості.</i>"
+                f"<i>Повний перелік надіслано на пошту.</i>"
             )
             await bot.send_message(
                 chat_id=telegram_id,
@@ -971,21 +971,6 @@ async def send_accountant_telegram(
                 disable_web_page_preview=True,
             )
 
-        # 2. Вкладення автономного інтерактивного HTML-файлу
-        if printable_html:
-            html_bytes = printable_html.encode("utf-8")
-            file_tag = ttn if is_np else str(delivery_data.get('id') or 'delivery')
-            doc_file = BufferedInputFile(
-                file=html_bytes,
-                filename=f"Vidomist_{file_tag}.html"
-            )
-            first_client = client_groups[0]["client"] if client_groups else (delivery_data.get("client") or "")
-            doc_caption = f"📄 Відомість ({'ТТН: ' + ttn if is_np else first_client})"
-            await bot.send_document(
-                chat_id=telegram_id,
-                document=doc_file,
-                caption=doc_caption
-            )
         return {"success": True}
     except Exception as e:
         logger.error(f"Error sending delivery to accountant in Telegram ({telegram_id}): {e}")
